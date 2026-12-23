@@ -23,6 +23,7 @@ mod paste_tx;
 pub mod portable;
 #[cfg(target_os = "linux")]
 mod primary_selection;
+pub mod remote_mic;
 mod secure_input;
 mod settings;
 mod shortcut;
@@ -197,6 +198,10 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // The frontend is responsible for calling the `initialize_enigo` command
     // after onboarding completes. This avoids triggering permission dialogs
     // on macOS before the user is ready.
+
+    // Initialize the remote Android microphone receiver before opening any
+    // always-on microphone stream so "Remote Phone Mic" is ready immediately.
+    remote_mic::init(app_handle.clone());
 
     // Initialize the managers. The audio recorder receives the streaming router
     // explicitly, so always-on microphone startup can wire live-preview frames

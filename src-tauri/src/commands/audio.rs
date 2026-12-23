@@ -204,8 +204,13 @@ pub fn get_microphone_mode(app: AppHandle) -> Result<bool, String> {
 pub async fn get_available_microphones() -> Result<Vec<AudioDevice>, String> {
     // cpal device enumeration can stall — run it off the webview/main run loop.
     tokio::task::spawn_blocking(|| {
-        let devices = handy_recorder::list_input_devices()
-            .map_err(|e| format!("Failed to list audio devices: {}", e))?;
+        let devices = match handy_recorder::list_input_devices() {
+            Ok(devices) => devices,
+            Err(e) => {
+                warn!("Failed to list OS audio devices (Remote Phone Mic remains available): {e}");
+                Vec::new()
+            }
+        };
 
         let mut result = vec![AudioDevice {
             index: "default".to_string(),
@@ -224,6 +229,12 @@ pub async fn get_available_microphones() -> Result<Vec<AudioDevice>, String> {
                     is_default: false, // The explicit default is handled separately
                 }),
         );
+
+        result.push(AudioDevice {
+            index: crate::remote_mic::REMOTE_MIC_DEVICE_NAME.to_string(),
+            name: crate::remote_mic::REMOTE_MIC_DEVICE_NAME.to_string(),
+            is_default: false,
+        });
 
         Ok::<_, String>(result)
     })
@@ -355,6 +366,9 @@ pub fn is_recording(app: AppHandle) -> bool {
 #[tauri::command]
 #[specta::specta]
 pub async fn get_microphone_channels(device_name: String) -> Result<u16, String> {
+    if device_name == crate::remote_mic::REMOTE_MIC_DEVICE_NAME {
+        return Ok(1);
+    }
     // Device enumeration can stall, so keep it off the webview/main run loop.
     tokio::task::spawn_blocking(move || {
         let devices = handy_recorder::list_input_devices()

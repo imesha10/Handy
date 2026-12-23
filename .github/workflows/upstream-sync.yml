@@ -1,0 +1,163 @@
+name: "Daily Upstream Sync (cjpais/Handy)"
+
+on:
+  schedule:
+    - cron: "0 11 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  check-and-rebase:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.sync.outputs.should_build }}
+      new_tag: ${{ steps.sync.outputs.new_tag }}
+    steps:
+      - name: Checkout remote-mic branch
+        uses: actions/checkout@v5
+        with:
+          ref: remote-mic
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Check upstream release and rebase if newer
+        id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          LATEST_UPSTREAM="$(gh api repos/cjpais/Handy/releases/latest --jq '.tag_name')"
+          if [ -z "$LATEST_UPSTREAM" ]; then
+            echo "ERROR: could not determine latest upstream release tag" >&2
+            exit 1
+          fi
+
+          CURRENT_BASE=""
+          if [ -f .remote-mic-upstream-base ]; then
+            CURRENT_BASE="$(tr -d '[:space:]' < .remote-mic-upstream-base)"
+          fi
+
+          echo "Current fork base: ${CURRENT_BASE:-<unknown>}"
+          echo "Latest upstream Handy release: ${LATEST_UPSTREAM}"
+          echo "new_tag=${LATEST_UPSTREAM}" >> "$GITHUB_OUTPUT"
+
+          if [ "$CURRENT_BASE" = "$LATEST_UPSTREAM" ]; then
+            echo "Already up to date with upstream Handy ${LATEST_UPSTREAM}."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream https://github.com/cjpais/Handy.git
+          else
+            git remote add upstream https://github.com/cjpais/Handy.git
+          fi
+          git fetch upstream --tags
+
+          if ! git rev-parse -q --verify "refs/tags/${LATEST_UPSTREAM}" >/dev/null; then
+            echo "ERROR: upstream tag ${LATEST_UPSTREAM} not found after fetch" >&2
+            exit 1
+          fi
+
+          set +e
+          if [ -n "$CURRENT_BASE" ] && git rev-parse -q --verify "refs/tags/${CURRENT_BASE}" >/dev/null; then
+            git rebase --onto "refs/tags/${LATEST_UPSTREAM}" "refs/tags/${CURRENT_BASE}" remote-mic
+          else
+            git rebase "refs/tags/${LATEST_UPSTREAM}" remote-mic
+          fi
+          REBASE_RC=$?
+          set -e
+
+          if [ $REBASE_RC -ne 0 ]; then
+            CONFLICT_FILES="$(git diff --name-only --diff-filter=U || true)"
+            git rebase --abort || true
+
+            ISSUE_TITLE="Upstream sync conflict for Handy ${LATEST_UPSTREAM}"
+            ISSUE_BODY=$(cat <<EOF
+          Automated daily rebase of \`remote-mic\` from \`${CURRENT_BASE:-unknown}\` onto upstream \`cjpais/Handy\` \`${LATEST_UPSTREAM}\` hit merge conflicts.
+
+          ### Conflicting files
+          \`\`\`text
+          ${CONFLICT_FILES:-<unable to list conflicting files>}
+          \`\`\`
+
+          ### How to resolve
+          \`\`\`bash
+          git fetch upstream --tags
+          git checkout remote-mic
+          git rebase --onto ${LATEST_UPSTREAM} ${CURRENT_BASE:-<old_base_tag>} remote-mic
+          # Resolve conflicts, update .remote-mic-upstream-base to ${LATEST_UPSTREAM}, then:
+          git push origin remote-mic --force-with-lease
+          \`\`\`
+          EOF
+          )
+
+            EXISTING="$(gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number' || true)"
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --body "Re-checked on $(date -u +%Y-%m-%dT%H:%M:%SZ): conflict still reproduces.\n\n${ISSUE_BODY}"
+            else
+              gh issue create --title "$ISSUE_TITLE" --body "$ISSUE_BODY"
+            fi
+
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          printf '%s\n' "$LATEST_UPSTREAM" > .remote-mic-upstream-base
+          if ! git diff --quiet .remote-mic-upstream-base; then
+            git add .remote-mic-upstream-base
+            git commit -m "chore: sync remote-mic base to upstream Handy ${LATEST_UPSTREAM}"
+          fi
+
+          set +e
+          PUSH_OUT="$(git push origin remote-mic --force-with-lease 2>&1)"
+          PUSH_RC=$?
+          set -e
+
+          if [ $PUSH_RC -ne 0 ]; then
+            echo "$PUSH_OUT" >&2
+            ISSUE_TITLE="Upstream sync push needed for Handy ${LATEST_UPSTREAM}"
+            ISSUE_BODY=$(cat <<EOF
+          Clean rebase onto upstream \`cjpais/Handy\` \`${LATEST_UPSTREAM}\` succeeded, but pushing \`remote-mic\` with the current token was rejected (likely because rebased commits touch \`.github/workflows/\` and \`GITHUB_TOKEN\` lacks the \`workflow\` scope).
+
+          \`\`\`text
+          ${PUSH_OUT}
+          \`\`\`
+
+          To enable fully unattended pushes, add a repository secret \`SYNC_PAT\` (classic PAT with \`repo\` + \`workflow\` scopes), or run locally:
+          \`\`\`bash
+          git fetch upstream --tags
+          git checkout remote-mic
+          git rebase --onto ${LATEST_UPSTREAM} ${CURRENT_BASE:-<old_base_tag>} remote-mic
+          printf '%s\n' "${LATEST_UPSTREAM}" > .remote-mic-upstream-base
+          git add .remote-mic-upstream-base && git commit -m "chore: sync remote-mic base to upstream Handy ${LATEST_UPSTREAM}"
+          git push origin remote-mic --force-with-lease
+          \`\`\`
+          EOF
+          )
+            EXISTING="$(gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number' || true)"
+            if [ -z "$EXISTING" ]; then
+              gh issue create --title "$ISSUE_TITLE" --body "$ISSUE_BODY"
+            fi
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Successfully rebased and pushed remote-mic onto ${LATEST_UPSTREAM}."
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+  build-release:
+    needs: check-and-rebase
+    if: needs.check-and-rebase.outputs.should_build == 'true'
+    uses: ./.github/workflows/remote-mic-windows-build.yml
+    with:
+      release_tag: ${{ needs.check-and-rebase.outputs.new_tag }}
+    secrets: inherit

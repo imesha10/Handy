@@ -393,15 +393,29 @@ enum VadSlot {
     },
 }
 
+enum MicrophoneBackend {
+    Hardware(Recorder<CaptureSink>),
+    Remote(crate::remote_mic::RemoteMicRecorder),
+}
+
 /// An open microphone: the stream is running whether or not it is recording.
 struct OpenMicrophone {
-    recorder: Recorder<CaptureSink>,
+    recorder: MicrophoneBackend,
     /// Set when this recorder fails. Its own flag, so a failure handler that
     /// runs late can't mark a replacement recorder failed.
     failed: Arc<AtomicBool>,
 }
 
 impl OpenMicrophone {
+    fn remote(frames_per_chunk: usize) -> Result<Self, anyhow::Error> {
+        let recorder = crate::remote_mic::RemoteMicRecorder::open(frames_per_chunk)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(Self {
+            recorder: MicrophoneBackend::Remote(recorder),
+            failed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
     fn needs_reopen(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
@@ -520,7 +534,10 @@ fn open_microphone(config: RecorderConfig) -> Result<OpenMicrophone, handy_recor
         // start; a recording in progress keeps the audio captured before it.
         move |_| failed.store(true, Ordering::Release)
     })?;
-    Ok(OpenMicrophone { recorder, failed })
+    Ok(OpenMicrophone {
+        recorder: MicrophoneBackend::Hardware(recorder),
+        failed,
+    })
 }
 
 /// Opens with the selected channel, or averages all channels if the device
@@ -709,6 +726,15 @@ impl AudioRecordingManager {
             DesiredMicrophone::Selected(name) => (name.clone(), Some(name)),
             DesiredMicrophone::Clamshell(name) => (name, None),
         };
+
+        if device_name == crate::remote_mic::REMOTE_MIC_DEVICE_NAME {
+            debug!("device resolve: virtual remote phone microphone selected");
+            return MicrophoneResolution {
+                device: Some(device_name),
+                from_cache: false,
+                unavailable_selected_microphone: None,
+            };
+        }
 
         // Cache hit: skip the enumeration. A stale ID (device unplugged)
         // fails at open, where the caller invalidates and retries fresh.
@@ -974,28 +1000,35 @@ impl AudioRecordingManager {
         let channel = *self.selected_channel.lock().unwrap();
         let take_headset = self.airpods_mode.load(Ordering::Acquire);
         let open_started = Instant::now();
-        let microphone = match open_microphone_on_channel(
-            resolution.device.clone(),
-            channel,
-            take_headset,
-            frames_per_chunk,
-        ) {
-            Err(first_err) if resolution.from_cache => {
-                // The cached device ID may have gone stale (unplugged).
-                // Re-resolve from a fresh enumeration and retry once before
-                // surfacing the error.
-                warn!("Recorder open failed ({first_err}); re-resolving device and retrying once");
-                self.invalidate_device_cache();
-                resolution = self.resolve_microphone_device(&settings);
-                open_microphone_on_channel(
+        let microphone =
+            if resolution.device.as_deref() == Some(crate::remote_mic::REMOTE_MIC_DEVICE_NAME) {
+                OpenMicrophone::remote(frames_per_chunk)?
+            } else {
+                match open_microphone_on_channel(
                     resolution.device.clone(),
                     channel,
                     take_headset,
                     frames_per_chunk,
-                )
-            }
-            result => result,
-        }?;
+                ) {
+                    Err(first_err) if resolution.from_cache => {
+                        // The cached device ID may have gone stale (unplugged).
+                        // Re-resolve from a fresh enumeration and retry once before
+                        // surfacing the error.
+                        warn!(
+                        "Recorder open failed ({first_err}); re-resolving device and retrying once"
+                    );
+                        self.invalidate_device_cache();
+                        resolution = self.resolve_microphone_device(&settings);
+                        open_microphone_on_channel(
+                            resolution.device.clone(),
+                            channel,
+                            take_headset,
+                            frames_per_chunk,
+                        )
+                    }
+                    result => result,
+                }?
+            };
         debug!(
             "mic stream breakdown: device_resolve={:?} vad_ensure={:?} open={:?}",
             resolve_elapsed,
@@ -1051,15 +1084,40 @@ impl AudioRecordingManager {
             let _ = self.collect_recording(&microphone);
             *is_recording = false;
         }
-        if let Err(e) = microphone.recorder.close() {
-            warn!("Closing the microphone failed: {e}");
+        match microphone.recorder {
+            MicrophoneBackend::Hardware(recorder) => {
+                if let Err(e) = recorder.close() {
+                    warn!("Closing the microphone failed: {e}");
+                }
+            }
+            MicrophoneBackend::Remote(recorder) => {
+                recorder.close();
+            }
         }
     }
 
     /// Stops the recording on `microphone`, returning its audio and taking
     /// back the detector it borrowed.
     fn collect_recording(&self, microphone: &OpenMicrophone) -> Vec<f32> {
-        match microphone.recorder.stop() {
+        let recorder = match &microphone.recorder {
+            MicrophoneBackend::Remote(recorder) => {
+                return match recorder.stop() {
+                    Some(sink) => {
+                        let captured = sink.finish();
+                        self.return_vad(captured.vad);
+                        self.last_input_silent
+                            .store(captured.input_silent, Ordering::Release);
+                        captured.samples
+                    }
+                    None => {
+                        self.last_input_silent.store(false, Ordering::Release);
+                        Vec::new()
+                    }
+                };
+            }
+            MicrophoneBackend::Hardware(recorder) => recorder,
+        };
+        match recorder.stop() {
             Ok(stopped) => {
                 match &stopped.end_reason {
                     EndReason::StopCalled => {}
@@ -1177,7 +1235,31 @@ impl AudioRecordingManager {
                 self.return_vad(sink.into_vad());
                 return Err(anyhow::anyhow!("Recorder not available"));
             };
-            match microphone.recorder.start(sink) {
+            let hardware_recorder = match &microphone.recorder {
+                MicrophoneBackend::Remote(recorder) => match recorder.start(sink) {
+                    Ok(()) => {
+                        let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                        *self.is_recording.lock().unwrap() = true;
+                        self.set_state(
+                            &mut state,
+                            RecordingState::Recording {
+                                binding_id: binding_id.to_string(),
+                            },
+                        );
+                        debug!("Recording requested for binding {binding_id} (Remote Phone Mic)");
+                        return Ok(RecordingReadiness {
+                            receiver,
+                            generation,
+                        });
+                    }
+                    Err((msg, sink)) => {
+                        self.return_vad(sink.into_vad());
+                        return Err(anyhow::anyhow!(msg));
+                    }
+                },
+                MicrophoneBackend::Hardware(recorder) => recorder,
+            };
+            match hardware_recorder.start(sink) {
                 Ok(()) => {
                     let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
                     *self.is_recording.lock().unwrap() = true;

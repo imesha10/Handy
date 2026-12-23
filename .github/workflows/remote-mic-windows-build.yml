@@ -1,0 +1,367 @@
+name: "Remote Mic Windows Build & Release"
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub release tag (defaults to v<version> from tauri.conf.json)"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "Optional GitHub release tag (defaults to v<version> from tauri.conf.json)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: C:\h
+    steps:
+      - name: Enable long paths (Windows)
+        shell: pwsh
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
+            -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+          git config --system core.longpaths true
+
+      - name: Checkout remote-mic branch
+        uses: actions/checkout@v5
+        with:
+          ref: remote-mic
+          fetch-depth: 0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/sponsor-images/com2.png
+
+      - name: Read app version
+        id: version
+        shell: pwsh
+        run: |
+          $conf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $ver = $conf.version
+          $tag = if ("${{ inputs.release_tag }}".Trim()) { "${{ inputs.release_tag }}".Trim() } else { "v$ver" }
+          Write-Host "App version: $ver | Release tag: $tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "release_tag=$tag"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            C:\h\release\deps
+            C:\h\release\build
+          key: remote-mic-win-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            remote-mic-win-cargo-
+
+      - name: Install Vulkan SDK (Windows x64)
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+
+      - name: Locate VC++ runtime redist for app-local bundling (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsRoot = & $vswhere -latest -products * -property installationPath
+          if (-not $vsRoot) { throw "vswhere found no Visual Studio installation" }
+          $versionFile = Join-Path $vsRoot "VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt"
+          $redistVersion = (Get-Content $versionFile).Trim()
+          $archDir = Join-Path $vsRoot "VC\Redist\MSVC\$redistVersion\x64"
+          if (-not (Test-Path $archDir)) { throw "VC++ redist arch dir not found: $archDir" }
+          $crt = Get-ChildItem $archDir -Directory -Filter "Microsoft.VC*.CRT" |
+            Sort-Object Name | Select-Object -Last 1
+          if (-not $crt -or -not (Test-Path (Join-Path $crt.FullName "msvcp140.dll"))) {
+            throw "VC++ CRT redist dir not found or incomplete under: $archDir"
+          }
+          $omp = Get-ChildItem $archDir -Directory -Filter "Microsoft.VC*.OpenMP" |
+            Sort-Object Name | Select-Object -Last 1
+          if (-not $omp -or -not (Test-Path (Join-Path $omp.FullName "vcomp140.dll"))) {
+            throw "VC++ OpenMP redist dir not found or incomplete under: $archDir"
+          }
+          $dirs = "$($crt.FullName);$($omp.FullName)"
+          Write-Host "HANDY_VC_REDIST_DIRS=$dirs"
+          Add-Content -Path $env:GITHUB_ENV -Value "HANDY_VC_REDIST_DIRS=$dirs"
+
+      - name: Install SPIRV-Headers for transcribe-cpp Vulkan build (Windows x64)
+        shell: pwsh
+        run: |
+          vcpkg install spirv-headers:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install spirv-headers failed" }
+          $prefix = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows" -replace '\\','/'
+          $combined = if ($env:CMAKE_PREFIX_PATH) { "$prefix;$env:CMAKE_PREFIX_PATH" } else { $prefix }
+          Add-Content -Path $env:GITHUB_ENV -Value "CMAKE_PREFIX_PATH=$combined"
+          Write-Host "CMAKE_PREFIX_PATH=$combined"
+
+      - name: Bundle Google Platform Tools adb (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = Join-Path $env:RUNNER_TEMP "platform-tools-latest-windows.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "platform-tools-extract"
+          $adbDest = "src-tauri/resources/adb"
+
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zipPath
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          New-Item -ItemType Directory -Force -Path $adbDest | Out-Null
+          $files = @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
+          foreach ($f in $files) {
+            $src = Join-Path $extractDir "platform-tools\$f"
+            if (-not (Test-Path $src)) {
+              throw "Expected Platform Tools file missing: $src"
+            }
+            Copy-Item -Path $src -Destination (Join-Path $adbDest $f) -Force
+          }
+          Get-ChildItem $adbDest | Format-Table Name, Length
+
+      - name: Patch tauri.conf.json at build time (fork updater & no Azure signing)
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import json, os, sys
+
+          pubkey = os.environ.get("TAURI_UPDATER_PUBKEY", "").strip()
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          if not pubkey:
+              sys.exit("ERROR: TAURI_UPDATER_PUBKEY repository variable is empty")
+          if not repo:
+              sys.exit("ERROR: GITHUB_REPOSITORY is empty")
+
+          path = "src-tauri/tauri.conf.json"
+          with open(path, "r", encoding="utf-8") as f:
+              conf = json.load(f)
+
+          conf.setdefault("bundle", {})["createUpdaterArtifacts"] = True
+          win = conf["bundle"].setdefault("windows", {})
+          win.pop("signCommand", None)
+
+          updater = conf.setdefault("plugins", {}).setdefault("updater", {})
+          updater["pubkey"] = pubkey
+          updater["endpoints"] = [
+              f"https://github.com/{repo}/releases/latest/download/latest.json"
+          ]
+
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(conf, f, indent=2)
+              f.write("\n")
+
+          print("Patched bundle.windows:", json.dumps(win, indent=2))
+          print("Patched plugins.updater:", json.dumps(updater, indent=2))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run remote_mic unit tests
+        shell: pwsh
+        run: |
+          Push-Location src-tauri
+          try {
+            cargo test --lib remote_mic -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: bun install
+
+      - name: Build Windows installers and Tauri updater signatures
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          bun run tauri build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Audit Windows package contents (runtime DLLs + bundled adb)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "src-tauri/target" }
+          $bundleBase = Join-Path $targetRoot "release/bundle"
+
+          $nsis = Get-ChildItem (Join-Path $bundleBase "nsis") -Filter "*.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "No NSIS installer found under $bundleBase\nsis" }
+
+          $installDir = Join-Path $env:RUNNER_TEMP "handy-audit-install"
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+          New-Item -ItemType Directory -Path $installDir | Out-Null
+
+          $proc = Start-Process -FilePath $nsis.FullName -ArgumentList @("/S", "/PORTABLE", "/D=$installDir") -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Silent portable install failed with exit code $($proc.ExitCode)"
+          }
+
+          $requiredFiles = @(
+            "handy.exe",
+            "msvcp140.dll",
+            "vcruntime140.dll",
+            "vcomp140.dll",
+            "resources\adb\adb.exe",
+            "resources\adb\AdbWinApi.dll",
+            "resources\adb\AdbWinUsbApi.dll"
+          )
+          foreach ($rel in $requiredFiles) {
+            $full = Join-Path $installDir $rel
+            if (-not (Test-Path $full)) {
+              throw "Installed package is missing required file: $rel"
+            }
+          }
+
+          $handy = Join-Path $installDir "handy.exe"
+          $deviceOutput = (& $handy --list-devices | Out-String)
+          Write-Host $deviceOutput
+          if ($LASTEXITCODE -ne 0) {
+            throw "handy.exe --list-devices exited with $LASTEXITCODE"
+          }
+          Remove-Item -Recurse -Force $installDir
+          Write-Host "Audit passed: handy.exe, VC++ runtime DLLs, and bundled adb verified."
+
+      - name: Generate and validate latest.json & collect release assets
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $env:RUNNER_TEMP "release-assets"
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+
+          $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "src-tauri/target" }
+          $bundleBase = Join-Path $targetRoot "release/bundle"
+
+          $nsisExe = Get-ChildItem (Join-Path $bundleBase "nsis") -Filter "*.exe" | Select-Object -First 1
+          $nsisSig = Get-ChildItem (Join-Path $bundleBase "nsis") -Filter "*.exe.sig" | Select-Object -First 1
+          $msiFile = Get-ChildItem (Join-Path $bundleBase "msi") -Filter "*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $msiSig = Get-ChildItem (Join-Path $bundleBase "msi") -Filter "*.msi.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
+
+          if (-not $nsisExe -or -not $nsisSig) {
+            throw "Missing NSIS installer or updater .sig file in $bundleBase\nsis"
+          }
+
+          Copy-Item $nsisExe.FullName -Destination $stageDir
+          Copy-Item $nsisSig.FullName -Destination $stageDir
+          if ($msiFile) { Copy-Item $msiFile.FullName -Destination $stageDir }
+          if ($msiSig) { Copy-Item $msiSig.FullName -Destination $stageDir }
+
+          $env:STAGE_DIR = $stageDir
+          $env:NSIS_NAME = $nsisExe.Name
+          $env:NSIS_SIG_PATH = $nsisSig.FullName
+          $env:MSI_NAME = if ($msiFile) { $msiFile.Name } else { "" }
+          $env:MSI_SIG_PATH = if ($msiSig) { $msiSig.FullName } else { "" }
+
+          @'
+          import datetime, json, os, sys
+
+          version = os.environ["APP_VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          stage = os.environ["STAGE_DIR"]
+          nsis_name = os.environ["NSIS_NAME"]
+          nsis_sig = open(os.environ["NSIS_SIG_PATH"], "r", encoding="utf-8").read().strip()
+
+          if not nsis_sig:
+              sys.exit("ERROR: NSIS signature file is empty")
+
+          nsis_url = f"https://github.com/{repo}/releases/download/{tag}/{nsis_name}"
+          platforms = {
+              "windows-x86_64": {"signature": nsis_sig, "url": nsis_url},
+              "windows-x86_64-nsis": {"signature": nsis_sig, "url": nsis_url},
+          }
+
+          msi_name = os.environ.get("MSI_NAME", "").strip()
+          msi_sig_path = os.environ.get("MSI_SIG_PATH", "").strip()
+          if msi_name and msi_sig_path and os.path.isfile(msi_sig_path):
+              msi_sig = open(msi_sig_path, "r", encoding="utf-8").read().strip()
+              if msi_sig:
+                  platforms["windows-x86_64-msi"] = {
+                      "signature": msi_sig,
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{msi_name}",
+                  }
+
+          manifest = {
+              "version": version,
+              "notes": f"Handy {tag} with integrated Remote Phone Mic (USB + Wi-Fi).",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+
+          out_path = os.path.join(stage, "latest.json")
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+          # Validate generated manifest.
+          loaded = json.load(open(out_path, "r", encoding="utf-8"))
+          assert loaded["version"] == version, "version mismatch"
+          win_entry = loaded["platforms"]["windows-x86_64"]
+          assert win_entry["url"].startswith(f"https://github.com/{repo}/releases/download/"), "bad url"
+          assert len(win_entry["signature"]) > 20, "empty signature"
+          print("Validated latest.json:\n", json.dumps(loaded, indent=2))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-ChildItem $stageDir | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $env:RUNNER_TEMP "release-assets"
+          $assets = Get-ChildItem $stageDir -File | Select-Object -ExpandProperty FullName
+          $notes = @"
+          Handy **$env:RELEASE_TAG** with built-in **Remote Phone Mic** (USB + Wi-Fi).
+
+          - Drop-in replacement for stock Handy (`com.pais.handy`) — keeps existing models, shortcuts, and settings.
+          - Bundled Windows `adb.exe` for plug-and-play USB mode (`adb reverse tcp:55123 tcp:55123`).
+          - Automatic LAN Wi-Fi discovery (`UDP 55124`) and seamless USB ↔ Wi-Fi failover.
+          - Signed Tauri updater manifest (`latest.json`) for 1-click in-app updates.
+          "@
+
+          gh release view "$env:RELEASE_TAG" 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:RELEASE_TAG" @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit "$env:RELEASE_TAG" --title "Handy $env:RELEASE_TAG (Remote Phone Mic)" --notes $notes --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create "$env:RELEASE_TAG" @assets `
+              --target remote-mic `
+              --title "Handy $env:RELEASE_TAG (Remote Phone Mic)" `
+              --notes $notes `
+              --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
