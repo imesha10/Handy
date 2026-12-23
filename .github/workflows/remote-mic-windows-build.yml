@@ -176,17 +176,6 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run remote_mic unit tests
-        shell: pwsh
-        run: |
-          Push-Location src-tauri
-          try {
-            cargo test --lib remote_mic -- --nocapture
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-          }
-
       - name: Install frontend dependencies
         shell: pwsh
         run: bun install
@@ -199,6 +188,17 @@ jobs:
         run: |
           bun run tauri build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run remote_mic unit tests (release profile)
+        shell: pwsh
+        run: |
+          Push-Location src-tauri
+          try {
+            cargo test --release --lib remote_mic -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
 
       - name: Audit Windows package contents (runtime DLLs + bundled adb)
         shell: pwsh
