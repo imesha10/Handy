@@ -676,9 +676,12 @@ impl AudioRecordingManager {
             last_input_silent: Arc::new(AtomicBool::new(false)),
         };
 
-        // Always-on?  Open immediately.
+        // Always-on? Open immediately, but do not fail app startup if no OS
+        // input device is currently available (e.g., before selecting "Remote Phone Mic").
         if matches!(mode, MicrophoneMode::AlwaysOn) {
-            manager.start_microphone_stream()?;
+            if let Err(e) = manager.start_microphone_stream() {
+                warn!("Failed to open always-on microphone at startup: {e}");
+            }
         }
 
         Ok(manager)
@@ -1336,9 +1339,12 @@ impl AudioRecordingManager {
         // Device settings changed; re-enumerate the device and restart capture.
         self.invalidate_device_cache();
         let was_open = *self.is_open.lock().unwrap();
-        if was_open {
+        let is_always_on = matches!(*self.mode.lock().unwrap(), MicrophoneMode::AlwaysOn);
+        if was_open || is_always_on {
             self.close_generation.fetch_add(1, Ordering::SeqCst);
-            self.stop_microphone_stream();
+            if was_open {
+                self.stop_microphone_stream();
+            }
             self.start_microphone_stream()?;
         }
         Ok(())
