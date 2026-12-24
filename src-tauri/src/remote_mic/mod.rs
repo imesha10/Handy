@@ -34,6 +34,13 @@ const TICK_INTERVAL: Duration = Duration::from_millis(20);
 const OUTPUT_SAMPLE_RATE: u32 = 16_000;
 const DECIMATION_FACTOR: usize = 3;
 const FRAME_SAMPLES_16K: usize = FRAME_SAMPLES_48K / DECIMATION_FACTOR;
+/// Maximum number of 20 ms frames drained per tick when catching up after a
+/// recovered TCP burst or phone-side outage spool (12 s max).
+const MAX_BURST_FRAMES_PER_TICK: usize = 600;
+/// Hold back artificial silence injection for up to 3.0 s (150 x 20 ms) when
+/// unmuted during a transient network stutter or fast reconnect, so recovered
+/// speech stitches seamlessly without fake dead-air gaps inside words.
+const STALL_SILENCE_GRACE_TICKS: usize = 150;
 
 static HUB: OnceLock<Arc<RemoteMicHub>> = OnceLock::new();
 
@@ -240,11 +247,21 @@ impl RemoteMicHub {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.as_ref().is_some_and(|s| s.id == session_id) {
             *guard = None;
-            self.audio_buffer.clear();
+            // Preserve buffered frames if a recording is active or armed so
+            // words that arrived right before a disconnect are never dropped.
+            self.audio_buffer.clear_if_idle();
             true
         } else {
             false
         }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        let guard = self
+            .active_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_ref().is_some_and(|s| s.muted)
     }
 
     pub fn is_wifi_session_active(&self) -> bool {
@@ -387,6 +404,8 @@ struct ActiveRemoteSink {
     decimator: Decimator3x,
     pending_16k: Vec<f32>,
     frames_per_chunk: usize,
+    sent_any_chunk: bool,
+    consecutive_empty_ticks: usize,
 }
 
 impl ActiveRemoteSink {
@@ -397,14 +416,12 @@ impl ActiveRemoteSink {
             decimator: Decimator3x::new(),
             pending_16k: Vec::with_capacity(frames_per_chunk + FRAME_SAMPLES_16K),
             frames_per_chunk,
+            sent_any_chunk: false,
+            consecutive_empty_ticks: 0,
         }
     }
 
-    fn push_48k_frame(&mut self, frame_48k: &[f32; FRAME_SAMPLES_48K]) {
-        let mut frame_16k = [0.0f32; FRAME_SAMPLES_16K];
-        self.decimator.process_960(frame_48k, &mut frame_16k);
-        self.pending_16k.extend_from_slice(&frame_16k);
-
+    fn emit_pending_chunks(&mut self) {
         let chunk_size = self.frames_per_chunk;
         while self.pending_16k.len() >= chunk_size {
             self.sink.process_chunk(AudioChunk {
@@ -414,6 +431,37 @@ impl ActiveRemoteSink {
                 valid_frames: chunk_size,
             });
             self.pending_16k.drain(..chunk_size);
+        }
+    }
+
+    fn push_48k_frame(&mut self, frame_48k: &[f32; FRAME_SAMPLES_48K]) {
+        let mut frame_16k = [0.0f32; FRAME_SAMPLES_16K];
+        self.decimator.process_960(frame_48k, &mut frame_16k);
+        self.pending_16k.extend_from_slice(&frame_16k);
+        self.sent_any_chunk = true;
+        self.emit_pending_chunks();
+    }
+
+    /// Drains any remaining 48 kHz samples sitting in the ring buffer right
+    /// when `stop()` is called, including any trailing sub-20 ms partial frame.
+    fn drain_tail_samples(&mut self, samples_48k: &[f32]) {
+        let mut offset = 0usize;
+        let mut frame = [0.0f32; FRAME_SAMPLES_48K];
+        while offset + FRAME_SAMPLES_48K <= samples_48k.len() {
+            frame.copy_from_slice(&samples_48k[offset..offset + FRAME_SAMPLES_48K]);
+            self.push_48k_frame(&frame);
+            offset += FRAME_SAMPLES_48K;
+        }
+        let rem = samples_48k.len().saturating_sub(offset);
+        if rem > 0 {
+            frame.fill(0.0);
+            frame[..rem].copy_from_slice(&samples_48k[offset..]);
+            let mut frame_16k = [0.0f32; FRAME_SAMPLES_16K];
+            self.decimator.process_960(&frame, &mut frame_16k);
+            let valid_16k = rem.div_ceil(DECIMATION_FACTOR).min(FRAME_SAMPLES_16K);
+            self.pending_16k.extend_from_slice(&frame_16k[..valid_16k]);
+            self.sent_any_chunk = true;
+            self.emit_pending_chunks();
         }
     }
 
@@ -476,22 +524,47 @@ impl RemoteMicRecorder {
 
     fn producer_loop(shared: Arc<ProducerShared>) {
         let mut frame_48k = [0.0f32; FRAME_SAMPLES_48K];
+        let silence_48k = [0.0f32; FRAME_SAMPLES_48K];
         let mut next_tick = Instant::now();
 
         while !shared.stop_flag.load(Ordering::Acquire) {
-            if let Some(hub) = HUB.get() {
-                hub.audio_buffer.pop_frame_or_silence(&mut frame_48k);
-            } else {
-                frame_48k.fill(0.0);
-            }
-
             {
                 let mut sink_guard = shared
                     .sink
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+
                 if let Some(active) = sink_guard.as_mut() {
-                    active.push_48k_frame(&frame_48k);
+                    if let Some(hub) = HUB.get() {
+                        let mut popped = 0usize;
+                        while popped < MAX_BURST_FRAMES_PER_TICK
+                            && hub.audio_buffer.try_pop_frame(&mut frame_48k)
+                        {
+                            active.push_48k_frame(&frame_48k);
+                            popped += 1;
+                        }
+
+                        if popped > 0 {
+                            active.consecutive_empty_ticks = 0;
+                        } else {
+                            active.consecutive_empty_ticks =
+                                active.consecutive_empty_ticks.saturating_add(1);
+                            let emit_silence = !active.sent_any_chunk
+                                || hub.is_muted()
+                                || active.consecutive_empty_ticks >= STALL_SILENCE_GRACE_TICKS;
+                            if emit_silence {
+                                active.push_48k_frame(&silence_48k);
+                            }
+                        }
+                    } else {
+                        active.push_48k_frame(&silence_48k);
+                    }
+                } else if let Some(hub) = HUB.get() {
+                    // When truly idle (neither recording nor burst-armed), pop
+                    // stale frames so standby audio never lingers.
+                    if !hub.audio_buffer.is_burst_mode() {
+                        let _ = hub.audio_buffer.try_pop_frame(&mut frame_48k);
+                    }
                 }
             }
 
@@ -520,6 +593,9 @@ impl RemoteMicRecorder {
         if guard.is_some() {
             return Err(("Remote Phone Mic is already recording".to_string(), sink));
         }
+        if let Some(hub) = HUB.get() {
+            hub.audio_buffer.set_recording(true);
+        }
         *guard = Some(ActiveRemoteSink::new(sink, self.frames_per_chunk));
         drop(guard);
         self.shared.wake_cv.notify_one();
@@ -535,7 +611,23 @@ impl RemoteMicRecorder {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.take()
         };
-        active.map(ActiveRemoteSink::flush_and_into_sink)
+        if let Some(mut active) = active {
+            if let Some(hub) = HUB.get() {
+                // Flush every sample already received over TCP before ending
+                // the recording, then return the ring buffer to idle mode.
+                let tail = hub.audio_buffer.drain_remaining_samples();
+                if !tail.is_empty() {
+                    active.drain_tail_samples(&tail);
+                }
+                hub.audio_buffer.set_recording(false);
+            }
+            Some(active.flush_and_into_sink())
+        } else {
+            if let Some(hub) = HUB.get() {
+                hub.audio_buffer.set_recording(false);
+            }
+            None
+        }
     }
 
     pub fn close(&self) {
@@ -550,6 +642,9 @@ impl RemoteMicRecorder {
         };
         if let Some(handle) = handle {
             let _ = handle.join();
+        }
+        if let Some(hub) = HUB.get() {
+            hub.audio_buffer.set_recording(false);
         }
     }
 }

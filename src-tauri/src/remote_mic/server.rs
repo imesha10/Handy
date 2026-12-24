@@ -268,6 +268,9 @@ fn handle_control(hub: &RemoteMicHub, session_id: u64, payload: &[u8]) {
         }
         "trigger_toggle" => {
             debug!("remote_mic: session #{session_id} requested trigger_toggle");
+            if !hub.audio_buffer.is_burst_mode() {
+                hub.audio_buffer.arm_recording_burst();
+            }
             crate::signal_handle::send_transcription_input(
                 &hub.app_handle,
                 "transcribe",
@@ -276,6 +279,7 @@ fn handle_control(hub: &RemoteMicHub, session_id: u64, payload: &[u8]) {
         }
         "trigger_start" => {
             debug!("remote_mic: session #{session_id} requested trigger_start");
+            hub.audio_buffer.arm_recording_burst();
             if let Some(coordinator) = hub.app_handle.try_state::<TranscriptionCoordinator>() {
                 coordinator.send_input(
                     "transcribe",
