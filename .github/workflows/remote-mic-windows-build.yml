@@ -160,6 +160,8 @@ jobs:
           conf.setdefault("bundle", {})["createUpdaterArtifacts"] = True
           win = conf["bundle"].setdefault("windows", {})
           win.pop("signCommand", None)
+          nsis = win.setdefault("nsis", {})
+          nsis["installerHooks"] = "nsis/remote-mic-hooks.nsh"
 
           updater = conf.setdefault("plugins", {}).setdefault("updater", {})
           updater["pubkey"] = pubkey

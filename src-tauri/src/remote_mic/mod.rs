@@ -328,6 +328,11 @@ pub fn init(app_handle: tauri::AppHandle) {
     }
 }
 
+/// Stops background Remote Phone Mic helper loops cleanly on Handy exit.
+pub fn shutdown() {
+    adb::stop();
+}
+
 /// 31-tap Blackman-windowed sinc low-pass FIR + 3:1 decimator (48 kHz -> 16 kHz).
 ///
 /// Group delay is only 15 samples @ 48 kHz (~0.31 ms) with > 65 dB stopband
