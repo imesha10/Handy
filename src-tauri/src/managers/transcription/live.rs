@@ -140,6 +140,17 @@ fn finish_chunks(
     }
 }
 
+/// Buffered-streaming Parakeet unified checkpoints (`parakeet-unified-en-0.6b`,
+/// `nemotron-labs-unified-asr-0.6b`) re-encode a sliding 5.6 s left-context
+/// window while carrying RNN-T predictor LSTM state across chunks. After a
+/// pause longer than 5.6 s, the encoder forgets prior speech while the
+/// predictor stays mid-sentence, causing dropped words after the pause. Keep
+/// live streaming for the real-time preview overlay, then drop the stream on
+/// stop and run full-clip batch decoding for the final transcript.
+fn prefers_batch_finalization(arch: &str, variant: &str) -> bool {
+    arch.eq_ignore_ascii_case("parakeet") && variant.to_ascii_lowercase().contains("unified")
+}
+
 /// A stream the model decodes as audio arrives, with preview text emitted
 /// to the overlay.
 struct StreamSession<'a> {
@@ -150,6 +161,10 @@ struct StreamSession<'a> {
     /// In auto mode the model's own LID is the best remaining evidence; the
     /// snapshot is only materialized when it can change the outcome.
     want_language: bool,
+    /// When true, live streaming drives the preview overlay only; on stop we
+    /// reset the stream immediately and let `complete()` decode the full clip
+    /// in batch.
+    finalize_in_batch: bool,
 }
 
 impl<'a> StreamSession<'a> {
@@ -201,10 +216,11 @@ impl<'a> StreamSession<'a> {
             }
         };
 
+        let finalize_in_batch = prefers_batch_finalization(&info.arch, &info.variant);
         tm.stream_active.store(true, Ordering::Release);
         info!(
-            "Live streaming transcription started (model '{}', backend '{}')",
-            model_id, info.backend
+            "Live streaming transcription started (model '{}', backend '{}', finalize_in_batch={})",
+            model_id, info.backend, finalize_in_batch
         );
         Some(Self {
             tm,
@@ -212,6 +228,7 @@ impl<'a> StreamSession<'a> {
             stream,
             perf,
             want_language: matches!(output_language, OutputLanguageEvidence::Unknown),
+            finalize_in_batch,
         })
     }
 
@@ -221,6 +238,18 @@ impl<'a> StreamSession<'a> {
     }
 
     fn finish(self) -> Result<Option<Decoded>, EngineError> {
+        if self.finalize_in_batch {
+            info!(
+                "Live preview ended for '{}'; resetting stream to finalize with full-clip batch decode",
+                self.model_id
+            );
+            // Dropping the handle marks it closed so queued preview feeds are
+            // skipped immediately and sends StreamReset before batch runs.
+            drop(self.stream);
+            lock_perf(&self.perf).log_finalized(0);
+            return Ok(None);
+        }
+
         let result = match self.stream.finalize(self.want_language) {
             // After finalize the committed prefix holds the full text;
             // display() = committed + tentative is the safe read.
@@ -259,5 +288,26 @@ impl<'a> StreamSession<'a> {
         };
         lock_perf(&self.perf).log_finalized(chars);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_batch_finalization_matches_parakeet_unified_variants() {
+        assert!(prefers_batch_finalization("parakeet", "unified-en-0.6b"));
+        assert!(prefers_batch_finalization(
+            "parakeet",
+            "nemotron-labs-unified-asr-0.6b"
+        ));
+        assert!(prefers_batch_finalization("Parakeet", "UNIFIED-EN-0.6B"));
+        assert!(!prefers_batch_finalization(
+            "parakeet",
+            "nemotron-speech-streaming-en-0.6b"
+        ));
+        assert!(!prefers_batch_finalization("moonshine_streaming", "small"));
+        assert!(!prefers_batch_finalization("whisper", "unified-test"));
     }
 }

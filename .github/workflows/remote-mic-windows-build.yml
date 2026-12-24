@@ -198,6 +198,8 @@ jobs:
           try {
             cargo test --release --lib remote_mic -- --nocapture
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --release --lib managers::transcription::live::tests -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location
           }
