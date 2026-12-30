@@ -349,6 +349,7 @@ jobs:
           $notes = @"
           Handy **$env:RELEASE_TAG** with built-in **Remote Phone Mic** (USB + Wi-Fi).
 
+          - **Update both apps, then pair them.** The phone mic needs Phone Mic for Handy 1.9.0 or newer. Pair once under Settings > General > Sound; everything between phone and PC is encrypted from then on.
           - Drop-in replacement for stock Handy (`com.pais.handy`) — keeps existing models, shortcuts, and settings.
           - Bundled Windows `adb.exe` for plug-and-play USB mode (`adb reverse tcp:55123 tcp:55123`).
           - Automatic LAN Wi-Fi discovery (`UDP 55124`) and seamless USB ↔ Wi-Fi failover.
