@@ -4,13 +4,13 @@
 //! printed is `{"port": …}`.
 //! Usage: `remote-mic-test-server <folder for the pairing file>`
 
+use remote_mic_test_server::audio_buffer::FRAME_SAMPLES_48K;
 use remote_mic_test_server::hub::{Host, RemoteMicConfig, RemoteMicHub, Trigger, PAIRING_WINDOW};
 use remote_mic_test_server::server;
 use serde_json::json;
 use std::io::BufRead;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,29 +41,47 @@ impl Host for TestHost {
     fn status_changed(&self, _: &RemoteMicHub) {}
 }
 
-static RECORDING: AtomicBool = AtomicBool::new(false);
+/// The first 16-bit sample of each 20 ms frame.
+type Frames = Vec<i64>;
 
-/// The first 16-bit sample of each 20 ms frame in the last recording.
-static RECORDED: Mutex<Vec<i64>> = Mutex::new(Vec::new());
-const FRAME_SAMPLES: usize = 960;
+/// The recording that is running, if there is one.
+static RECORDING: Mutex<Option<Frames>> = Mutex::new(None);
+/// The last one that has ended.
+static RECORDED: Mutex<Frames> = Mutex::new(Vec::new());
 
 fn start(hub: &RemoteMicHub, pressed_at: Instant) {
-    if !RECORDING.swap(true, Ordering::SeqCst) {
+    let mut recording = RECORDING.lock().unwrap();
+    if recording.is_none() {
         hub.recording_started(pressed_at);
+        *recording = Some(Vec::new());
     }
 }
 
 fn finish(hub: &RemoteMicHub) {
-    if !RECORDING.swap(false, Ordering::SeqCst) {
+    let Some(mut frames) = RECORDING.lock().unwrap().take() else {
         return;
-    }
-    let samples = hub.audio_buffer.drain_remaining_samples();
-    *RECORDED.lock().unwrap() = samples
-        .iter()
-        .step_by(FRAME_SAMPLES)
-        .map(|s| (s * 32768.0) as i64)
-        .collect();
+    };
+    collect(hub, &mut frames);
+    *RECORDED.lock().unwrap() = frames;
     hub.recording_stopped();
+}
+
+fn collect(hub: &RemoteMicHub, frames: &mut Frames) {
+    let mut frame = [0.0; FRAME_SAMPLES_48K];
+    while hub.audio_buffer.try_pop_frame(&mut frame) {
+        frames.push((frame[0] * 32768.0) as i64);
+    }
+}
+
+/// Takes the audio out as it arrives, like Handy does. The buffer only holds
+/// the last few seconds.
+fn collect_forever(hub: &RemoteMicHub) {
+    loop {
+        if let Some(frames) = RECORDING.lock().unwrap().as_mut() {
+            collect(hub, frames);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn main() {
@@ -79,6 +97,8 @@ fn main() {
     println!("{}", json!({"port": listener.local_addr().unwrap().port()}));
     let serving = Arc::clone(&hub);
     thread::spawn(move || server::serve(&serving, &listener));
+    let recording = Arc::clone(&hub);
+    thread::spawn(move || collect_forever(&recording));
 
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
