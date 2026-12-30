@@ -7,6 +7,7 @@ on:
     paths:
       - "src-tauri/src/remote_mic/**"
       - "tests/remote-mic/**"
+      - "src/**"
       - ".github/workflows/remote-mic-tests.yml"
 
 permissions:
@@ -39,3 +40,20 @@ jobs:
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: rustfmt --check --edition 2021 src-tauri/src/remote_mic/*.rs tests/remote-mic/src/*.rs
+
+  settings-screen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - run: bun run lint
+      - run: bun run check:translations
+      - run: bunx prettier --check $(git diff --name-only --diff-filter=d origin/remote-mic...HEAD -- '*.ts' '*.tsx' '*.json' '*.md' '*.yml')

@@ -25,10 +25,12 @@ import "./i18n";
 // Initialize model store (loads models and sets up event listeners)
 import { useModelStore } from "./stores/modelStore";
 import { useNoticeStore } from "./stores/noticeStore";
+import { usePhoneMicStore } from "./stores/phoneMicStore";
 import { useTranscriptionJobsStore } from "./stores/transcriptionJobsStore";
 useModelStore.getState().initialize();
 useTranscriptionJobsStore.getState().initialize();
 useNoticeStore.getState().initialize();
+usePhoneMicStore.getState().initialize();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

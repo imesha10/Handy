@@ -1057,6 +1057,47 @@ async dismissNotice(source: NoticeSource, code: NoticeCode) : Promise<void> {
  */
 async dismissOverlayNotice() : Promise<void> {
     await TAURI_INVOKE("dismiss_overlay_notice");
+},
+async getPhoneMicStatus() : Promise<PhoneMicStatus> {
+    return await TAURI_INVOKE("get_phone_mic_status");
+},
+/**
+ * Waits for a phone to pair. Progress arrives as `PhoneMicStatusChanged`.
+ */
+async startPhonePairing() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("start_phone_pairing") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The user saw the same code on both screens.
+ */
+async confirmPhonePairing() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("confirm_phone_pairing") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async cancelPhonePairing() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("cancel_phone_pairing") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async unpairPhone() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("unpair_phone") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -1066,6 +1107,7 @@ async dismissOverlayNotice() : Promise<void> {
 export const events = __makeEvents__<{
 historyUpdatePayload: HistoryUpdatePayload,
 noticesChanged: NoticesChanged,
+phoneMicStatusChanged: PhoneMicStatusChanged,
 recordingStateEvent: RecordingStateEvent,
 streamPhaseEvent: StreamPhaseEvent,
 streamTextEvent: StreamTextEvent,
@@ -1074,6 +1116,7 @@ transcriptionJob: TranscriptionJob
 }>({
 historyUpdatePayload: "history-update-payload",
 noticesChanged: "notices-changed",
+phoneMicStatusChanged: "phone-mic-status-changed",
 recordingStateEvent: "recording-state-event",
 streamPhaseEvent: "stream-phase-event",
 streamTextEvent: "stream-text-event",
@@ -1368,6 +1411,10 @@ notices: Notice[];
  * `None` when a notice was cleared.
  */
 raised: Notice | null }
+/**
+ * Which of the two apps has to be updated before they can connect.
+ */
+export type OutdatedApp = "phone" | "handy"
 export type OverlayPosition = "top" | "bottom"
 /**
  * Which recording overlay to display. `Minimal` and `Live` share one base
@@ -1377,8 +1424,33 @@ export type OverlayPosition = "top" | "bottom"
  */
 export type OverlayStyle = "none" | "minimal" | "live"
 export type PaginatedHistory = { entries: HistoryEntry[]; has_more: boolean }
+export type PairingFailure = "timed_out" | "cancelled_on_phone" | "connection_lost" | "not_saved"
+/**
+ * What Handy's pairing dialog shows.
+ */
+export type PairingStatus = { state: "idle" } | 
+/**
+ * Waiting for a phone to ask.
+ */
+{ state: "waiting" } | 
+/**
+ * Both screens show `code`. `confirmed` once the user accepted it here.
+ */
+{ state: "comparing"; phone_name: string; code: string; confirmed: boolean } | { state: "failed"; reason: PairingFailure }
 export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_shift_v" | "external_script"
 export type PermissionAccess = "allowed" | "denied" | "unknown"
+/**
+ * What Handy's settings show about the phone.
+ */
+export type PhoneMicStatus = { 
+/**
+ * The paired phone, connected or not.
+ */
+phone_name: string | null; connected_via: Transport | null; outdated_app: OutdatedApp | null; pairing: PairingStatus }
+/**
+ * Sent whenever something the phone row shows has changed.
+ */
+export type PhoneMicStatusChanged = { status: PhoneMicStatus }
 /**
  * Request format a post-processing endpoint speaks. Built-in providers have a
  * fixed format; only the custom provider lets the user change it.
@@ -1552,6 +1624,7 @@ export type TranscriptionOutcome =
  * Transcribing or pasting failed.
  */
 "failed"
+export type Transport = "usb" | "wifi"
 export type TypingTool = "auto" | "wtype" | "kwtype" | "dotool" | "ydotool" | "xdotool"
 export type VadBackend = "silero" | "earshot"
 export type WindowsMicrophonePermissionStatus = { supported: boolean; overall_access: PermissionAccess; device_access: PermissionAccess; app_access: PermissionAccess; desktop_app_access: PermissionAccess }

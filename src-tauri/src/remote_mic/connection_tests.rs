@@ -340,7 +340,7 @@ fn a_phone_that_stays_unencrypted_is_ignored() {
     let _ = write_frame(&mut stream, FRAME_CONTROL, br#"{"cmd":"trigger_start"}"#);
     let mut rest = Vec::new();
     let _ = stream.read_to_end(&mut rest);
-    assert_eq!(pc.hub.audio_buffer.len(), 0);
+    assert_eq!(pc.hub.audio_buffer.buffered(), 0);
     assert!(pc.triggers().is_empty());
 }
 
@@ -532,17 +532,17 @@ fn only_takes_audio_during_a_dictation() {
 
     connection.send_bytes(FRAME_AUDIO_PCM, &[1u8; 1920]);
     marker(&mut connection, 1);
-    assert_eq!(pc.hub.audio_buffer.len(), 0);
+    assert_eq!(pc.hub.audio_buffer.buffered(), 0);
 
     pc.hub.recording_started(Instant::now());
     connection.send_bytes(FRAME_AUDIO_PCM, &[1u8; 1920]);
     marker(&mut connection, 2);
-    assert_eq!(pc.hub.audio_buffer.len(), SAMPLE_RATE_48K / 50);
+    assert_eq!(pc.hub.audio_buffer.buffered(), SAMPLE_RATE_48K / 50);
 
     connection.send(FRAME_CONTROL, &json!({"cmd": "mute"}));
     connection.send_bytes(FRAME_AUDIO_PCM, &[1u8; 1920]);
     marker(&mut connection, 3);
-    assert_eq!(pc.hub.audio_buffer.len(), 0);
+    assert_eq!(pc.hub.audio_buffer.buffered(), 0);
 }
 
 #[test]

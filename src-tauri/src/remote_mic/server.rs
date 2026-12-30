@@ -253,10 +253,8 @@ fn handle_control(hub: &RemoteMicHub, session_id: u64, payload: &[u8]) {
         "trigger_toggle" => hub.trigger(Trigger::Toggle),
         "trigger_start" => hub.trigger(Trigger::Start),
         "trigger_stop" => hub.trigger(Trigger::Stop),
-        "dictation_finish" => {
-            if control.id.is_some_and(|id| hub.is_running_dictation(id)) {
-                hub.trigger(Trigger::Finish);
-            }
+        "dictation_finish" if control.id.is_some_and(|id| hub.is_running_dictation(id)) => {
+            hub.trigger(Trigger::Finish);
         }
         _ => {}
     }

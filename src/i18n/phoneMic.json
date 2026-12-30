@@ -1,0 +1,33 @@
+{
+  "title": "Phone",
+  "description": "Use your Android phone as the microphone. Pair it once and it connects by itself, over USB or Wi-Fi. Then choose Remote Phone Mic as your microphone.",
+  "connectedUsb": "Connected over USB",
+  "connectedWifi": "Connected over Wi-Fi",
+  "notConnected": "Not connected",
+  "pair": "Pair a phone",
+  "unpair": "Unpair",
+  "failedTitle": "Phone Pairing Failed",
+  "outdated": {
+    "phoneTitle": "Update the Phone App",
+    "phone": "A phone tried to connect, but its Phone Mic app is too old for this version of Handy. Update the app on your phone, then pair it here.",
+    "handyTitle": "Update Handy",
+    "handy": "A phone tried to connect, but its Phone Mic app needs a newer version of Handy. Update Handy on this PC."
+  },
+  "dialog": {
+    "title": "Pair a Phone",
+    "waiting": "On your phone, open Phone Mic for Handy and tap Pair with Handy.",
+    "waitingHint": "The phone has to be on the same Wi-Fi as this PC, or plugged in over USB.",
+    "compare": "Does {{phone}} show the same code?",
+    "compareHint": "If the codes are different, click Cancel. Something else may be trying to connect.",
+    "cancel": "Cancel",
+    "match": "Codes match",
+    "confirmed": "Now tap Codes match on your phone.",
+    "tryAgain": "Try again"
+  },
+  "failure": {
+    "timed_out": "No phone was paired in time.",
+    "cancelled_on_phone": "Pairing was cancelled on the phone.",
+    "connection_lost": "The phone disconnected before pairing finished.",
+    "not_saved": "Handy couldn't save the pairing."
+  }
+}

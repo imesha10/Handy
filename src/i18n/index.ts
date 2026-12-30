@@ -2,6 +2,7 @@ import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 import { locale } from "@tauri-apps/plugin-os";
 import { LANGUAGE_METADATA } from "./languages";
+import phoneMic from "./phoneMic.json";
 import { commands } from "@/bindings";
 import {
   getLanguageDirection,
@@ -23,6 +24,10 @@ for (const [path, module] of Object.entries(localeModules)) {
     resources[langCode] = { translation: module.default };
   }
 }
+
+// The phone mic is this fork's own, so its text stays out of the upstream files.
+// It's in English only; every language falls back to that.
+resources.en.translation.phoneMic = phoneMic;
 
 // Build supported languages list from discovered locales + metadata
 export const SUPPORTED_LANGUAGES = Object.keys(resources)

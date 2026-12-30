@@ -92,8 +92,8 @@ impl AudioRingBuffer {
         if !self.is_burst_mode_locked(&inner) {
             return;
         }
-        for chunk in bytes.chunks_exact(2) {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in bytes.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(*chunk);
             inner.samples.push_back(f32::from(sample) / 32768.0);
         }
         let excess = inner.samples.len().saturating_sub(MAX_BUFFER_SAMPLES);
@@ -135,7 +135,7 @@ impl AudioRingBuffer {
     }
 
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    pub fn buffered(&self) -> usize {
         self.lock().samples.len()
     }
 }
@@ -176,18 +176,18 @@ mod tests {
     fn audio_outside_a_dictation_is_discarded() {
         let buf = AudioRingBuffer::new();
         buf.push_pcm_i16le(&pcm(4800));
-        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.buffered(), 0);
 
         buf.set_recording(true);
         buf.push_pcm_i16le(&pcm(4800));
-        assert_eq!(buf.len(), 4800);
+        assert_eq!(buf.buffered(), 4800);
 
         // The tail of this take must not turn up in the next one.
         buf.set_recording(false);
         buf.push_pcm_i16le(&pcm(4800));
-        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.buffered(), 0);
         buf.set_recording(true);
-        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.buffered(), 0);
     }
 
     #[test]
@@ -203,7 +203,7 @@ mod tests {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         buf.push_pcm_i16le(&bytes);
-        assert_eq!(buf.len(), total_samples);
+        assert_eq!(buf.buffered(), total_samples);
 
         // Verify oldest sample (0) is intact — nothing was discarded.
         let mut frame = [0.0f32; FRAME_SAMPLES_48K];
@@ -217,7 +217,7 @@ mod tests {
         let buf = AudioRingBuffer::new();
         buf.set_recording(true);
         buf.push_pcm_i16le(&pcm(MAX_BUFFER_SAMPLES + 10));
-        assert_eq!(buf.len(), MAX_BUFFER_SAMPLES);
+        assert_eq!(buf.buffered(), MAX_BUFFER_SAMPLES);
     }
 
     #[test]
@@ -234,7 +234,7 @@ mod tests {
         buf.clear_if_idle();
         buf.set_recording(true);
         assert_eq!(buf.drain_remaining_samples().len(), early);
-        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.buffered(), 0);
     }
 
     #[test]
@@ -245,7 +245,7 @@ mod tests {
         buf.set_recording(false);
         buf.push_pcm_i16le(&pcm(960));
         buf.set_recording(true);
-        assert_eq!(buf.len(), 960);
+        assert_eq!(buf.buffered(), 960);
     }
 
     #[test]
@@ -255,6 +255,6 @@ mod tests {
         buf.push_pcm_i16le(&pcm(960));
         buf.lock().armed_until = Some(Instant::now());
         buf.set_recording(true);
-        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.buffered(), 0);
     }
 }
