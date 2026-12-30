@@ -724,17 +724,18 @@ impl RemoteMicHub {
 
     /// The user clicked **Cancel**, or closed the message about a failure.
     pub fn cancel_pairing(&self) {
-        let channel = {
+        {
             let mut state = self.lock();
-            match std::mem::replace(&mut state.pairing, Pairing::Idle) {
-                Pairing::Comparing { channel, .. } => Some(channel),
+            match &state.pairing {
                 Pairing::Idle => return,
-                _ => None,
+                // Sent with the lock held: the connection's thread closes it as
+                // soon as it sees that the attempt is over.
+                Pairing::Comparing { channel, .. } => {
+                    let _ = channel.send_json(FRAME_PAIR, &PairMessage::Cancel);
+                }
+                _ => {}
             }
-        };
-        if let Some(channel) = channel {
-            let _ = channel.send_json(FRAME_PAIR, &PairMessage::Cancel);
-            channel.shutdown();
+            state.pairing = Pairing::Idle;
         }
         self.notify();
     }

@@ -423,6 +423,26 @@ fn neither_side_alone_can_complete_the_pairing() {
 }
 
 #[test]
+fn the_phone_always_hears_about_a_cancel() {
+    let pc = Pc::new();
+    let phone = phone();
+    for _ in 0..50 {
+        pc.hub.start_pairing(PAIRING_WINDOW).unwrap();
+        let (mut connection, _) = Connection::exchange_codes(&pc, &phone);
+        wait_for("the code", || {
+            matches!(pc.pairing(), PairingStatus::Comparing { .. })
+        });
+        // Wakes the connection's thread, which closes it if the attempt is over.
+        connection.send(FRAME_PAIR, &json!({"step": "confirm"}));
+        pc.hub.cancel_pairing();
+        assert_eq!(connection.receive(FRAME_PAIR), json!({"step": "cancel"}));
+        connection.wait_until_closed();
+        assert_eq!(pc.pairing(), PairingStatus::Idle);
+    }
+    assert_eq!(pc.hub.status().phone_name, None);
+}
+
+#[test]
 fn a_failed_attempt_needs_a_new_click() {
     let pc = Pc::new();
     let phone = phone();
