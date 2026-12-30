@@ -8,10 +8,10 @@ This specification defines the exact network protocol shared between the **Handy
 
 ## 1. Ports & Transports
 
-| Port    | Protocol | Purpose                                                                                            |
-| ------- | -------- | -------------------------------------------------------------------------------------------------- |
-| `55123` | TCP      | Pairing, control and audio (identical over LAN Wi-Fi and USB `adb reverse tcp:55123 tcp:55123`)    |
-| `55124` | UDP      | Home-LAN auto-discovery                                                                            |
+| Port    | Protocol | Purpose                                                                                         |
+| ------- | -------- | ----------------------------------------------------------------------------------------------- |
+| `55123` | TCP      | Pairing, control and audio (identical over LAN Wi-Fi and USB `adb reverse tcp:55123 tcp:55123`) |
+| `55124` | UDP      | Home-LAN auto-discovery                                                                         |
 
 - **TCP_NODELAY** MUST be enabled immediately on both client and server sockets upon connection.
 - **USB Priority:** When a phone is attached over USB, the desktop invokes `adb -s <serial> reverse tcp:55123 tcp:55123` and the phone connects to `127.0.0.1:55123` with `"transport": "usb"`.
@@ -86,11 +86,11 @@ The PC answers with one `HELLO_ACK` frame:
 { "ok": true, "version": 2, "error": null }
 ```
 
-| Situation                                      | `HELLO_ACK`                                             | Who tells the user                                                                    |
-| ---------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Same version                                   | `ok: true`                                              | —                                                                                     |
-| Phone is older (`version` lower than the PC's) | `ok: false`, `error: "update_phone"`                    | Handy: "Update the phone app". Newer phone apps show it too.                          |
-| PC is older, but knows this rule               | `ok: false`, `error: "update_handy"`                    | Both                                                                                  |
+| Situation                                      | `HELLO_ACK`                                              | Who tells the user                                                                    |
+| ---------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Same version                                   | `ok: true`                                               | —                                                                                     |
+| Phone is older (`version` lower than the PC's) | `ok: false`, `error: "update_phone"`                     | Handy: "Update the phone app". Newer phone apps show it too.                          |
+| PC is older, but knows this rule               | `ok: false`, `error: "update_handy"`                     | Both                                                                                  |
 | PC runs version 1                              | `ok: false` without `version` (`error: "invalid_hello"`) | Phone: "Update Handy on your PC". Any `ok: false` without a `version` means the same. |
 
 These two messages are the only ones ever sent unencrypted, and they can be forged. The worst a forgery achieves is a wrong "update" message: the connection is refused either way.
@@ -139,12 +139,12 @@ The PC answers with `HELLO_ACK`:
 - `dictation` is the dictation running on the PC right now, or `null`. See section 6.
 - On `ok: false` the PC closes the connection. `error` is one of:
 
-| `error`              | Meaning                                                                                                         |
-| -------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `error`              | Meaning                                                                                                                                                                                |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `not_paired`         | This PC is not paired with this phone. The phone forgets the pairing and asks the user to pair again. It can trust this answer, because the PC's certificate has already been checked. |
-| `not_pairing`        | `mode` was `"pair"`, but the user hasn't clicked **Pair a phone** (or another phone got there first). Retry.     |
-| `unsupported_format` | Audio parameters not supported.                                                                                 |
-| `invalid_hello`      | Malformed `HELLO`.                                                                                              |
+| `not_pairing`        | `mode` was `"pair"`, but the user hasn't clicked **Pair a phone** (or another phone got there first). Retry.                                                                           |
+| `unsupported_format` | Audio parameters not supported.                                                                                                                                                        |
+| `invalid_hello`      | Malformed `HELLO`.                                                                                                                                                                     |
 
 ---
 
@@ -154,13 +154,13 @@ One phone pairs with one PC. Pairing again replaces the previous partner. The us
 
 After a `HELLO` with `"mode": "pair"` and a `HELLO_ACK` with `ok: true`, both sides exchange `PAIR` frames:
 
-| # | Direction  | Payload                                       | Meaning                                              |
-| - | ---------- | --------------------------------------------- | ---------------------------------------------------- |
-| 1 | PC → Phone | `{"step":"commit","value":"<hex commitment>"}` | Locks in the PC's random number without revealing it |
-| 2 | Phone → PC | `{"step":"nonce","value":"<hex phone_nonce>"}` | 32 random bytes                                      |
-| 3 | PC → Phone | `{"step":"nonce","value":"<hex pc_nonce>"}`    | 32 random bytes; the phone checks them against (1)   |
-| 4 | Both       | `{"step":"confirm"}`                          | The user said the codes match on this side           |
-| – | Both       | `{"step":"cancel"}`                           | The user said no, or gave up                         |
+| #   | Direction  | Payload                                        | Meaning                                              |
+| --- | ---------- | ---------------------------------------------- | ---------------------------------------------------- |
+| 1   | PC → Phone | `{"step":"commit","value":"<hex commitment>"}` | Locks in the PC's random number without revealing it |
+| 2   | Phone → PC | `{"step":"nonce","value":"<hex phone_nonce>"}` | 32 random bytes                                      |
+| 3   | PC → Phone | `{"step":"nonce","value":"<hex pc_nonce>"}`    | 32 random bytes; the phone checks them against (1)   |
+| 4   | Both       | `{"step":"confirm"}`                           | The user said the codes match on this side           |
+| –   | Both       | `{"step":"cancel"}`                            | The user said no, or gave up                         |
 
 ```text
 commitment = SHA-256("handy-phone-mic/2 commit" || pc_nonce || pc_fingerprint || phone_fingerprint)
@@ -172,7 +172,7 @@ The labels are ASCII without a terminator, and `||` joins raw bytes.
 
 Someone relaying between the two devices has to use certificates of their own, which gives the two screens different codes. The commitment stops them from searching for certificates or numbers that make the codes agree: each attempt has a one in a million chance.
 
-- Each side stores the other's fingerprint and name only after its own user confirmed **and** the other side's `confirm` arrived. The connection then closes, and the phone reconnects with `"mode": "connect"`.
+- Each side stores the other's fingerprint and name only after its own user confirmed **and** the other side's `confirm` arrived. The PC closes the connection once it has saved the pairing. The phone waits for that, for at most 2 s, before it connects with `"mode": "connect"`; connecting sooner could be answered with `not_paired`.
 - **One attempt per tap.** Once the phone has sent its nonce, or the PC has revealed its own, any failure ends the attempt. The user has to start again on that device; it MUST NOT retry by itself, because that would hand an attacker unlimited guesses.
 
 ### Test vector
@@ -199,11 +199,12 @@ code              = 288833
 - PC → Phone `{"cmd":"dictation_start","id":7,"age_ms":35}`: Handy started recording from the phone mic. `age_ms` is how long ago the user pressed the key, measured when the message is sent.
 - The phone sends the audio it remembers from `age_ms + 500 ms` before the message arrived (as far as its memory reaches), then continues live. The extra 500 ms covers the network delay and people who start talking as they press the key.
 - PC → Phone `{"cmd":"dictation_stop","id":7}`: recording ended, for whatever reason. The phone stops sending at once.
-- Phone → PC `{"cmd":"dictation_finish","id":7}`: the user tapped the phone's button to end a dictation that was started on the PC. Ignored unless `id` is the running dictation.
+- Phone → PC `{"cmd":"dictation_finish","id":7}`: the user tapped the phone's button to end a dictation that was started on the PC. The PC ignores it unless `id` is the running dictation, and ignores repeats.
 
 ### Started on the phone
 
 - The phone sends `trigger_start`, the last 200 ms it remembers, then live audio, and finally `trigger_stop`. It does not wait for `dictation_start`.
+- After `trigger_stop` the phone keeps sending audio until the matching `dictation_stop`, for at most 2 s, because Handy can be set to record a little longer than the user asked.
 - The PC still sends `dictation_start`. The phone uses its `id` to recognise a later `dictation_stop`, which ends the take on the phone too, for example when the user cancels it on the PC.
 
 ### Rules
@@ -211,7 +212,7 @@ code              = 288833
 - `id` increases with every dictation. A `dictation_stop` with any other `id` than the one the phone is sending for MUST be ignored; it belongs to an earlier dictation.
 - The phone MUST NOT send the same audio twice, even when two dictations follow each other closely.
 - While muted, the phone sends no audio, whatever the PC asks for.
-- **Reconnecting:** the phone keeps up to 12 s of unsent dictation audio during an outage. For a dictation started on the PC, it sends that audio only if `HELLO_ACK` reports the same `dictation.id`, and discards it otherwise. For one started on the phone, it sends `trigger_start` first.
+- **Reconnecting:** the phone keeps up to 12 s of unsent dictation audio during an outage. For a dictation started on the PC, it sends that audio only if `HELLO_ACK` reports the same `dictation.id`, and discards it otherwise. For one started on the phone, it sends `trigger_start` first. If the user already ended it and `trigger_stop` had been sent, but `HELLO_ACK` still reports it, the phone sends `dictation_finish` instead.
 
 ---
 

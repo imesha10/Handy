@@ -130,6 +130,8 @@ pub struct PhoneMicStatus {
 struct Dictation {
     id: u64,
     pressed_at: Instant,
+    /// The phone has already asked to end it.
+    finishing: bool,
 }
 
 impl Dictation {
@@ -540,6 +542,7 @@ impl RemoteMicHub {
         let dictation = Dictation {
             id: state.next_dictation_id,
             pressed_at,
+            finishing: false,
         };
         state.next_dictation_id += 1;
         state.dictation = Some(dictation);
@@ -554,8 +557,20 @@ impl RemoteMicHub {
         }
     }
 
-    pub fn is_running_dictation(&self, id: u64) -> bool {
-        self.lock().dictation.is_some_and(|d| d.id == id)
+    /// The phone wants to end the dictation it calls `id`. Ignored unless that
+    /// one is running. Repeats are ignored too: to Handy a second request looks
+    /// like the start of the next dictation.
+    pub fn finish_dictation(&self, id: u64) {
+        {
+            let mut state = self.lock();
+            match &mut state.dictation {
+                Some(dictation) if dictation.id == id && !dictation.finishing => {
+                    dictation.finishing = true;
+                }
+                _ => return,
+            }
+        }
+        self.trigger(Trigger::Finish);
     }
 
     // --- Pairing ----------------------------------------------------------

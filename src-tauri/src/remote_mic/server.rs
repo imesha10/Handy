@@ -247,15 +247,13 @@ fn handle_control(hub: &RemoteMicHub, session_id: u64, payload: &[u8]) {
     };
     debug!("remote_mic: session #{session_id} sent '{}'", control.cmd);
 
-    match control.cmd.as_str() {
-        "mute" => hub.set_muted(session_id, true),
-        "unmute" => hub.set_muted(session_id, false),
-        "trigger_toggle" => hub.trigger(Trigger::Toggle),
-        "trigger_start" => hub.trigger(Trigger::Start),
-        "trigger_stop" => hub.trigger(Trigger::Stop),
-        "dictation_finish" if control.id.is_some_and(|id| hub.is_running_dictation(id)) => {
-            hub.trigger(Trigger::Finish);
-        }
+    match (control.cmd.as_str(), control.id) {
+        ("mute", _) => hub.set_muted(session_id, true),
+        ("unmute", _) => hub.set_muted(session_id, false),
+        ("trigger_toggle", _) => hub.trigger(Trigger::Toggle),
+        ("trigger_start", _) => hub.trigger(Trigger::Start),
+        ("trigger_stop", _) => hub.trigger(Trigger::Stop),
+        ("dictation_finish", Some(id)) => hub.finish_dictation(id),
         _ => {}
     }
 }

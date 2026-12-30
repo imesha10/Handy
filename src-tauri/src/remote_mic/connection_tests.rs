@@ -501,19 +501,15 @@ fn tells_the_phone_when_a_dictation_starts_and_stops() {
     let (mut connection, ack) = Connection::hello(&pc, &phone, "connect");
     assert_eq!(ack["dictation"]["id"], second["id"]);
 
-    // The phone's button can end it, but only this one.
-    connection.send(
-        FRAME_CONTROL,
-        &json!({"cmd": "dictation_finish", "id": start["id"]}),
-    );
-    connection.send(
-        FRAME_CONTROL,
-        &json!({"cmd": "dictation_finish", "id": second["id"]}),
-    );
-    wait_for("the trigger", || !pc.triggers().is_empty());
+    // The phone's button can end it, but only this one and only once.
+    for id in [&start["id"], &second["id"], &second["id"]] {
+        connection.send(FRAME_CONTROL, &json!({"cmd": "dictation_finish", "id": id}));
+    }
+    connection.send(FRAME_CONTROL, &json!({"cmd": "trigger_stop"}));
+    wait_for("the triggers", || pc.triggers().contains(&Trigger::Stop));
+    assert_eq!(pc.triggers(), [Trigger::Finish, Trigger::Stop]);
     pc.hub.recording_stopped();
     assert_eq!(connection.receive(FRAME_CONTROL)["cmd"], "dictation_stop");
-    assert_eq!(pc.triggers(), [Trigger::Finish]);
 
     let (_, ack) = Connection::hello(&pc, &phone, "connect");
     assert_eq!(ack["dictation"], Value::Null);
