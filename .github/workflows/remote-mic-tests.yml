@@ -1,0 +1,41 @@
+name: "Remote Mic Tests"
+
+# Tests the phone connection on its own, without building all of Handy.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "src-tauri/src/remote_mic/**"
+      - "tests/remote-mic/**"
+      - ".github/workflows/remote-mic-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  connection:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "tests/remote-mic"
+
+      - name: Test pairing, encryption and dictation signals
+        run: cargo test --manifest-path tests/remote-mic/Cargo.toml
+
+      - name: Check for common mistakes
+        run: cargo clippy --manifest-path tests/remote-mic/Cargo.toml --all-targets -- -D warnings
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: rustfmt --check --edition 2021 src-tauri/src/remote_mic/*.rs tests/remote-mic/src/*.rs

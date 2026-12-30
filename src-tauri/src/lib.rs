@@ -829,6 +829,11 @@ pub fn run(cli_args: CliArgs) {
             notices::get_active_notices,
             notices::dismiss_notice,
             notices::dismiss_overlay_notice,
+            remote_mic::host::get_phone_mic_status,
+            remote_mic::host::start_phone_pairing,
+            remote_mic::host::confirm_phone_pairing,
+            remote_mic::host::cancel_phone_pairing,
+            remote_mic::host::unpair_phone,
         ])
         .events(collect_events![
             managers::history::HistoryUpdatePayload,
@@ -838,6 +843,7 @@ pub fn run(cli_args: CliArgs) {
             transcription_coordinator::RecordingStateEvent,
             actions::TranscriptionCompleteEvent,
             notices::NoticesChanged,
+            remote_mic::host::PhoneMicStatusChanged,
         ]);
 
     #[cfg(debug_assertions)] // <- Only export on non-release builds

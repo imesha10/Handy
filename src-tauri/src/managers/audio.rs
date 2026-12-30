@@ -1513,6 +1513,14 @@ impl AudioRecordingManager {
         self.recording_active.load(Ordering::SeqCst)
     }
 
+    /// The binding whose recording is running right now.
+    pub fn recording_binding(&self) -> Option<String> {
+        match &*self.state.lock().unwrap() {
+            RecordingState::Recording { binding_id } => Some(binding_id.clone()),
+            _ => None,
+        }
+    }
+
     /// Cancel any ongoing recording without returning audio samples
     pub fn cancel_recording(&self) {
         self.invalidate_recording_readiness();

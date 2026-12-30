@@ -1,5 +1,6 @@
 use super::RemoteMicHub;
 use std::sync::Arc;
+use tauri::AppHandle;
 
 #[cfg(target_os = "windows")]
 mod imp {
@@ -14,7 +15,7 @@ mod imp {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
-    use tauri::Manager;
+    use tauri::{AppHandle, Manager};
 
     /// Windows process creation flag preventing a console window from flashing.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -43,9 +44,9 @@ mod imp {
         !STOP_WATCHER.load(Ordering::Acquire)
     }
 
-    fn locate_bundled_adb_dir(hub: &RemoteMicHub) -> Option<PathBuf> {
+    fn locate_bundled_adb_dir(app: &AppHandle) -> Option<PathBuf> {
         // 1. Bundled inside Tauri's resource directory.
-        if let Ok(resource_dir) = hub.app_handle.path().resource_dir() {
+        if let Ok(resource_dir) = app.path().resource_dir() {
             for rel in ["resources/adb", "adb"] {
                 let candidate_dir = resource_dir.join(rel);
                 if candidate_dir.join("adb.exe").is_file() {
@@ -67,12 +68,12 @@ mod imp {
         None
     }
 
-    fn runtime_adb_dir(hub: &RemoteMicHub) -> PathBuf {
+    fn runtime_adb_dir(app: &AppHandle) -> PathBuf {
         // Keep the live ADB runtime directory strictly OUTSIDE the install
         // folder (and outside portable folders) so Windows never locks
         // `$INSTDIR\resources\adb\*` during reinstalls or in-place updates.
         if !crate::portable::is_portable() {
-            if let Ok(local_data) = hub.app_handle.path().app_local_data_dir() {
+            if let Ok(local_data) = app.path().app_local_data_dir() {
                 return local_data.join("adb-runtime");
             }
         }
@@ -160,9 +161,9 @@ mod imp {
         Ok(staged_adb)
     }
 
-    fn resolve_adb_binary(hub: &RemoteMicHub) -> Option<PathBuf> {
-        if let Some(bundled_dir) = locate_bundled_adb_dir(hub) {
-            let runtime_dir = runtime_adb_dir(hub);
+    fn resolve_adb_binary(app: &AppHandle) -> Option<PathBuf> {
+        if let Some(bundled_dir) = locate_bundled_adb_dir(app) {
+            let runtime_dir = runtime_adb_dir(app);
             let killer = |bin: &Path| {
                 let _ = run_adb(bin, &["kill-server"]);
             };
@@ -218,7 +219,7 @@ mod imp {
         serials
     }
 
-    pub fn spawn(hub: Arc<RemoteMicHub>) {
+    pub fn spawn(hub: Arc<RemoteMicHub>, app: AppHandle) {
         STOP_WATCHER.store(false, Ordering::Release);
         let tcp_port = hub.config.tcp_port;
         let result = thread::Builder::new()
@@ -230,7 +231,7 @@ mod imp {
 
                 while !STOP_WATCHER.load(Ordering::Acquire) {
                     if cached_adb_path.as_ref().is_none_or(|p| p != Path::new("adb") && !p.is_file()) {
-                        cached_adb_path = resolve_adb_binary(&hub);
+                        cached_adb_path = resolve_adb_binary(&app);
                     }
 
                     let Some(adb_path) = cached_adb_path.as_ref() else {
@@ -341,8 +342,9 @@ mod imp {
 mod imp {
     use super::RemoteMicHub;
     use std::sync::Arc;
+    use tauri::AppHandle;
 
-    pub fn spawn(_hub: Arc<RemoteMicHub>) {
+    pub fn spawn(_hub: Arc<RemoteMicHub>, _app: AppHandle) {
         // Bundled ADB watcher targets Windows; Wi-Fi and manual `adb reverse`
         // continue to work on all platforms.
     }
@@ -350,8 +352,8 @@ mod imp {
     pub fn stop() {}
 }
 
-pub fn spawn(hub: Arc<RemoteMicHub>) {
-    imp::spawn(hub);
+pub fn spawn(hub: Arc<RemoteMicHub>, app: AppHandle) {
+    imp::spawn(hub, app);
 }
 
 pub fn stop() {
@@ -381,10 +383,8 @@ ABC777\tdevice
 
     #[test]
     fn stages_adb_bundle_and_skips_recopy_when_unchanged() {
-        let base = std::env::temp_dir().join(format!(
-            "handy_adb_stage_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("handy_adb_stage_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let src = base.join("src");
         let dst = base.join("runtime");

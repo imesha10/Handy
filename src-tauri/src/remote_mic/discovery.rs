@@ -1,15 +1,15 @@
-use super::protocol::{pc_hostname, DiscoveryOffer, DiscoveryRequest, DISCOVERY_MAGIC};
-use super::RemoteMicHub;
+use super::hub::RemoteMicConfig;
+use super::protocol::{
+    pc_hostname, DiscoveryOffer, DiscoveryRequest, DISCOVERY_MAGIC, PROTOCOL_VERSION,
+};
 use log::{debug, info, warn};
 use std::net::UdpSocket;
-use std::sync::Arc;
 use std::thread;
 
 /// Spawns the UDP LAN discovery responder thread listening on `0.0.0.0:<udp_port>`.
-pub fn spawn(hub: Arc<RemoteMicHub>) {
-    let udp_port = hub.config.udp_port;
-    let tcp_port = hub.config.tcp_port;
-    let auth_required = !hub.config.pin.is_empty();
+pub fn spawn(config: &RemoteMicConfig) {
+    let udp_port = config.udp_port;
+    let tcp_port = config.tcp_port;
 
     let result = thread::Builder::new()
         .name("remote-mic-udp".to_string())
@@ -43,9 +43,9 @@ pub fn spawn(hub: Arc<RemoteMicHub>) {
                 let offer = DiscoveryOffer {
                     magic: DISCOVERY_MAGIC.to_string(),
                     msg_type: "offer".to_string(),
+                    version: PROTOCOL_VERSION,
                     tcp_port,
                     host_name: pc_hostname(),
-                    auth_required,
                 };
 
                 match serde_json::to_vec(&offer) {

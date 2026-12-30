@@ -1,28 +1,34 @@
 //! Self-contained remote Android microphone receiver for Handy (USB + Wi-Fi).
 //!
 //! Registers a single phone-agnostic virtual microphone named `"Remote Phone Mic"`
-//! that accepts 48 kHz mono `i16le` PCM over TCP (either directly over home LAN
-//! Wi-Fi or via USB `adb reverse`), decimates it cleanly to 16 kHz mono, and
-//! feeds Handy's existing `CaptureSink` (visualizer, VAD, live streaming, and
+//! that accepts 48 kHz mono `i16le` PCM from the paired phone over TLS (either
+//! directly over home LAN Wi-Fi or via USB `adb reverse`), decimates it cleanly
+//! to 16 kHz mono, and feeds Handy's existing `CaptureSink` (visualizer, VAD, live streaming, and
 //! batch transcription pipeline) on a steady 20 ms clock so Handy never blocks
 //! on stop or disconnect.
 
 pub mod adb;
 pub mod audio_buffer;
+#[cfg(test)]
+mod connection_tests;
 pub mod discovery;
+pub mod host;
+pub mod hub;
+pub mod pairing;
 pub mod protocol;
+pub mod secure;
 pub mod server;
+pub mod store;
 
 use crate::audio_toolkit::CaptureSink;
-use audio_buffer::{AudioRingBuffer, FRAME_SAMPLES_48K};
+use audio_buffer::FRAME_SAMPLES_48K;
 use handy_recorder::{AudioChunk, Sink};
+use hub::{RemoteMicConfig, RemoteMicHub};
 use log::{debug, info, warn};
-use protocol::{write_frame, ControlPayload, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, FRAME_CONTROL};
 use serde::Deserialize;
 use std::f32::consts::PI;
-use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,6 +36,7 @@ use std::time::{Duration, Instant};
 pub const REMOTE_MIC_DEVICE_NAME: &str = "Remote Phone Mic";
 
 const REMOTE_MIC_CONFIG_FILE: &str = "remote_mic.json";
+const PAIRING_FILE: &str = "remote_mic_pairing.json";
 const TICK_INTERVAL: Duration = Duration::from_millis(20);
 const OUTPUT_SAMPLE_RATE: u32 = 16_000;
 const DECIMATION_FACTOR: usize = 3;
@@ -41,286 +48,100 @@ const MAX_BURST_FRAMES_PER_TICK: usize = 600;
 /// unmuted during a transient network stutter or fast reconnect, so recovered
 /// speech stitches seamlessly without fake dead-air gaps inside words.
 const STALL_SILENCE_GRACE_TICKS: usize = 150;
+/// A request older than this belongs to a recording that never began.
+const MAX_REQUEST_AGE: Duration = Duration::from_secs(5);
 
 static HUB: OnceLock<Arc<RemoteMicHub>> = OnceLock::new();
+static DICTATION_REQUESTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transport {
-    Usb,
-    Wifi,
+pub fn hub() -> Option<&'static Arc<RemoteMicHub>> {
+    HUB.get()
 }
 
-impl Transport {
-    pub fn parse(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("usb") {
-            Self::Usb
-        } else {
-            Self::Wifi
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Usb => "usb",
-            Self::Wifi => "wifi",
-        }
-    }
+/// Notes when the user asked for a dictation. Preparing one takes a moment,
+/// and the phone needs to know how far back to go for the first words.
+pub fn dictation_requested(at: Instant) {
+    *DICTATION_REQUESTED_AT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(at);
 }
 
-#[derive(Debug, Clone)]
-pub struct RemoteMicConfig {
-    pub tcp_port: u16,
-    pub udp_port: u16,
-    pub pin: String,
-}
-
-impl Default for RemoteMicConfig {
-    fn default() -> Self {
-        Self {
-            tcp_port: DEFAULT_TCP_PORT,
-            udp_port: DEFAULT_UDP_PORT,
-            pin: String::new(),
-        }
-    }
+fn take_dictation_request() -> Instant {
+    DICTATION_REQUESTED_AT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .filter(|at| at.elapsed() < MAX_REQUEST_AGE)
+        .unwrap_or_else(Instant::now)
 }
 
 #[derive(Debug, Deserialize)]
 struct PartialRemoteMicConfig {
     tcp_port: Option<u16>,
     udp_port: Option<u16>,
-    pin: Option<String>,
 }
 
-impl RemoteMicConfig {
-    fn load(app_handle: &tauri::AppHandle) -> Self {
-        let mut cfg = Self::default();
-        let Ok(path) = crate::portable::resolve_app_data(app_handle, REMOTE_MIC_CONFIG_FILE) else {
-            return cfg;
-        };
-        if !path.is_file() {
-            return cfg;
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(content) => match serde_json::from_str::<PartialRemoteMicConfig>(&content) {
-                Ok(parsed) => {
-                    if let Some(p) = parsed.tcp_port.filter(|&p| p > 0) {
-                        cfg.tcp_port = p;
-                    }
-                    if let Some(p) = parsed.udp_port.filter(|&p| p > 0) {
-                        cfg.udp_port = p;
-                    }
-                    if let Some(pin) = parsed.pin {
-                        cfg.pin = pin;
-                    }
-                    info!(
-                        "remote_mic: loaded config from {} (tcp_port={}, udp_port={}, pin_set={})",
-                        path.display(),
-                        cfg.tcp_port,
-                        cfg.udp_port,
-                        !cfg.pin.is_empty()
-                    );
+fn load_config(app_handle: &tauri::AppHandle) -> RemoteMicConfig {
+    let mut cfg = RemoteMicConfig::default();
+    let Ok(path) = crate::portable::resolve_app_data(app_handle, REMOTE_MIC_CONFIG_FILE) else {
+        return cfg;
+    };
+    if !path.is_file() {
+        return cfg;
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(content) => match serde_json::from_str::<PartialRemoteMicConfig>(&content) {
+            Ok(parsed) => {
+                if let Some(p) = parsed.tcp_port.filter(|&p| p > 0) {
+                    cfg.tcp_port = p;
                 }
-                Err(e) => {
-                    warn!(
-                        "remote_mic: ignoring malformed config at {}: {e}",
-                        path.display()
-                    );
+                if let Some(p) = parsed.udp_port.filter(|&p| p > 0) {
+                    cfg.udp_port = p;
                 }
-            },
+                info!(
+                    "remote_mic: loaded config from {} (tcp_port={}, udp_port={})",
+                    path.display(),
+                    cfg.tcp_port,
+                    cfg.udp_port
+                );
+            }
             Err(e) => {
-                debug!("remote_mic: could not read {}: {e}", path.display());
+                warn!(
+                    "remote_mic: ignoring malformed config at {}: {e}",
+                    path.display()
+                );
             }
-        }
-        cfg
-    }
-}
-
-struct ActiveSession {
-    id: u64,
-    #[allow(dead_code)]
-    device_name: String,
-    transport: Transport,
-    muted: bool,
-    write_stream: Arc<Mutex<TcpStream>>,
-}
-
-/// Shared state coordinating incoming network audio, active phone sessions,
-/// and the virtual microphone stream.
-pub struct RemoteMicHub {
-    pub config: RemoteMicConfig,
-    pub audio_buffer: AudioRingBuffer,
-    pub app_handle: tauri::AppHandle,
-    active_session: Mutex<Option<ActiveSession>>,
-    next_session_id: AtomicU64,
-}
-
-impl RemoteMicHub {
-    fn new(app_handle: tauri::AppHandle) -> Self {
-        let config = RemoteMicConfig::load(&app_handle);
-        Self {
-            config,
-            audio_buffer: AudioRingBuffer::new(),
-            app_handle,
-            active_session: Mutex::new(None),
-            next_session_id: AtomicU64::new(1),
+        },
+        Err(e) => {
+            debug!("remote_mic: could not read {}: {e}", path.display());
         }
     }
-
-    /// Promotes a newly authenticated phone connection to active and cleanly
-    /// shuts down any previous connection without dropping queued audio.
-    pub fn promote_session(
-        &self,
-        device_name: String,
-        transport: Transport,
-        write_stream: Arc<Mutex<TcpStream>>,
-    ) -> u64 {
-        let id = self.next_session_id.fetch_add(1, Ordering::AcqRel);
-        let replaced = {
-            let mut guard = self
-                .active_session
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.replace(ActiveSession {
-                id,
-                device_name,
-                transport,
-                muted: false,
-                write_stream,
-            })
-        };
-
-        if let Some(old) = replaced {
-            debug!(
-                "remote_mic: closing previous session #{} ({}) after promoting #{} ({})",
-                old.id,
-                old.transport.as_str(),
-                id,
-                transport.as_str()
-            );
-            let stream = old
-                .write_stream
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-
-        id
-    }
-
-    pub fn is_session_active(&self, session_id: u64) -> bool {
-        let guard = self
-            .active_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.as_ref().is_some_and(|s| s.id == session_id)
-    }
-
-    pub fn should_accept_audio(&self, session_id: u64) -> bool {
-        let guard = self
-            .active_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .as_ref()
-            .is_some_and(|s| s.id == session_id && !s.muted)
-    }
-
-    pub fn set_muted(&self, session_id: u64, muted: bool) {
-        let mut guard = self
-            .active_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(session) = guard.as_mut() {
-            if session.id == session_id {
-                session.muted = muted;
-                if muted {
-                    self.audio_buffer.clear();
-                }
-            }
-        }
-    }
-
-    pub fn clear_session_if_current(&self, session_id: u64) -> bool {
-        let mut guard = self
-            .active_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.as_ref().is_some_and(|s| s.id == session_id) {
-            *guard = None;
-            // Preserve buffered frames if a recording is active or armed so
-            // words that arrived right before a disconnect are never dropped.
-            self.audio_buffer.clear_if_idle();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn is_muted(&self) -> bool {
-        let guard = self
-            .active_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.as_ref().is_some_and(|s| s.muted)
-    }
-
-    pub fn is_wifi_session_active(&self) -> bool {
-        let guard = self
-            .active_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .as_ref()
-            .is_some_and(|s| s.transport == Transport::Wifi)
-    }
-
-    /// Sends `CONTROL {"cmd":"switch_to_usb"}` to the active Wi-Fi phone so it
-    /// upgrades seamlessly to USB once `adb reverse` is ready.
-    pub fn send_switch_to_usb(&self) {
-        let write_stream = {
-            let guard = self
-                .active_session
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match guard.as_ref() {
-                Some(session) if session.transport == Transport::Wifi => {
-                    Arc::clone(&session.write_stream)
-                }
-                _ => return,
-            }
-        };
-
-        let payload = match serde_json::to_vec(&ControlPayload {
-            cmd: "switch_to_usb".to_string(),
-        }) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                warn!("remote_mic: failed to serialize switch_to_usb control frame: {e}");
-                return;
-            }
-        };
-
-        let mut writer = write_stream
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Err(e) = write_frame(&mut *writer, FRAME_CONTROL, &payload) {
-            debug!("remote_mic: failed to send switch_to_usb over Wi-Fi: {e}");
-        }
-    }
+    cfg
 }
 
 /// Initializes the remote phone mic subsystem once at Handy startup.
 pub fn init(app_handle: tauri::AppHandle) {
+    let pairing_file = match crate::portable::resolve_app_data(&app_handle, PAIRING_FILE) {
+        Ok(path) => path,
+        Err(e) => {
+            warn!("remote_mic: disabled, there's nowhere to keep the pairing: {e}");
+            return;
+        }
+    };
     let mut initialized_here = false;
     let hub = HUB.get_or_init(|| {
         initialized_here = true;
-        Arc::new(RemoteMicHub::new(app_handle))
+        RemoteMicHub::new(
+            load_config(&app_handle),
+            pairing_file,
+            Box::new(host::HandyHost::new(app_handle.clone())),
+        )
     });
 
     if initialized_here {
-        discovery::spawn(Arc::clone(hub));
+        discovery::spawn(&hub.config);
         server::spawn(Arc::clone(hub));
-        adb::spawn(Arc::clone(hub));
+        adb::spawn(Arc::clone(hub), app_handle);
         info!(
             "remote_mic: initialized (device='{}', tcp={}, udp={})",
             REMOTE_MIC_DEVICE_NAME, hub.config.tcp_port, hub.config.udp_port
@@ -564,12 +385,6 @@ impl RemoteMicRecorder {
                     } else {
                         active.push_48k_frame(&silence_48k);
                     }
-                } else if let Some(hub) = HUB.get() {
-                    // When truly idle (neither recording nor burst-armed), pop
-                    // stale frames so standby audio never lingers.
-                    if !hub.audio_buffer.is_burst_mode() {
-                        let _ = hub.audio_buffer.try_pop_frame(&mut frame_48k);
-                    }
                 }
             }
 
@@ -599,7 +414,7 @@ impl RemoteMicRecorder {
             return Err(("Remote Phone Mic is already recording".to_string(), sink));
         }
         if let Some(hub) = HUB.get() {
-            hub.audio_buffer.set_recording(true);
+            hub.recording_started(take_dictation_request());
         }
         *guard = Some(ActiveRemoteSink::new(sink, self.frames_per_chunk));
         drop(guard);
@@ -607,32 +422,26 @@ impl RemoteMicRecorder {
         Ok(())
     }
 
+    fn take_active(&self) -> Option<ActiveRemoteSink> {
+        self.shared
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
     pub fn stop(&self) -> Option<CaptureSink> {
-        let active = {
-            let mut guard = self
-                .shared
-                .sink
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.take()
-        };
-        if let Some(mut active) = active {
-            if let Some(hub) = HUB.get() {
-                // Flush every sample already received over TCP before ending
-                // the recording, then return the ring buffer to idle mode.
-                let tail = hub.audio_buffer.drain_remaining_samples();
-                if !tail.is_empty() {
-                    active.drain_tail_samples(&tail);
-                }
-                hub.audio_buffer.set_recording(false);
+        let mut active = self.take_active()?;
+        if let Some(hub) = HUB.get() {
+            // Flush every sample already received over TCP before ending the
+            // recording and telling the phone to stop sending.
+            let tail = hub.audio_buffer.drain_remaining_samples();
+            if !tail.is_empty() {
+                active.drain_tail_samples(&tail);
             }
-            Some(active.flush_and_into_sink())
-        } else {
-            if let Some(hub) = HUB.get() {
-                hub.audio_buffer.set_recording(false);
-            }
-            None
+            hub.recording_stopped();
         }
+        Some(active.flush_and_into_sink())
     }
 
     pub fn close(&self) {
@@ -648,8 +457,10 @@ impl RemoteMicRecorder {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
-        if let Some(hub) = HUB.get() {
-            hub.audio_buffer.set_recording(false);
+        if self.take_active().is_some() {
+            if let Some(hub) = HUB.get() {
+                hub.recording_stopped();
+            }
         }
     }
 }

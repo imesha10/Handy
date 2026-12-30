@@ -1,0 +1,28 @@
+# Compiles the phone mic's connection code without the rest of Handy, so its
+# tests take a minute instead of half an hour. The program is the PC side for
+# phone-mic-android's HandyInteropTest.
+[package]
+name = "remote-mic-test-server"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+log = "0.4"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+specta = { version = "=2.0.0-rc.22", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61.3", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+] }
+
+[dev-dependencies]
+tempfile = "3"

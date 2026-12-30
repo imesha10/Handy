@@ -1,36 +1,30 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Incoming audio sample rate from the phone (48 kHz mono).
 pub const SAMPLE_RATE_48K: usize = 48_000;
 /// One 20 ms frame at 48 kHz mono.
 pub const FRAME_SAMPLES_48K: usize = 960;
-/// Target playout depth (~40 ms at 48 kHz) used when trimming idle clock drift.
-pub const TARGET_BUFFER_SAMPLES: usize = 1_920;
-/// Hard ceiling while idle (80 ms at 48 kHz). Exceeding this drops oldest
-/// samples down to `TARGET_BUFFER_SAMPLES` so idle latency never drifts.
-pub const MAX_BUFFER_SAMPLES: usize = 3_840;
-/// Generous ceiling while actively recording or armed for an incoming burst
-/// (12 seconds at 48 kHz mono, ~2.3 MB). Ensures recovered TCP retransmit
-/// bursts and phone-side outage spools are preserved verbatim for dictation.
-pub const RECORDING_MAX_BUFFER_SAMPLES: usize = SAMPLE_RATE_48K * 12;
-/// How long an incoming `trigger_start` pre-arms burst buffering while waiting
-/// for Handy's `TranscriptionCoordinator` to open `RemoteMicRecorder::start`.
-const PRE_RECORDING_ARM_TTL: Duration = Duration::from_secs(5);
+/// Most audio kept while recording or about to (12 seconds, ~2.3 MB), so that
+/// what the phone held back during an outage arrives in full.
+pub const MAX_BUFFER_SAMPLES: usize = SAMPLE_RATE_48K * 12;
+/// How long audio is kept after the phone's start trigger, until the recording
+/// begins. It can take a while if Handy is still busy with the last dictation.
+const ARM_TTL: Duration = Duration::from_secs(30);
+/// The same, once the phone has said stop: Handy may not have caught up yet.
+const ARM_TTL_AFTER_STOP: Duration = Duration::from_secs(5);
 
 struct BufferInner {
     samples: VecDeque<f32>,
     armed_until: Option<Instant>,
 }
 
-/// Thread-safe adaptive ring buffer holding 48 kHz mono `f32` samples.
+/// Holds 48 kHz mono `f32` samples between the network and the recording.
 ///
-/// - **Idle mode:** caps depth to 80 ms (trimming to 40 ms) so standby latency
-///   stays ultra-tight.
-/// - **Recording / burst-armed mode:** expands cap to 12 s so intermittent
-///   Wi-Fi TCP bursts and phone outage spools never drop syllables.
+/// Only takes audio while recording, or while armed for a recording the phone
+/// has just asked for. Anything else is discarded.
 pub struct AudioRingBuffer {
     inner: Mutex<BufferInner>,
     recording: AtomicBool,
@@ -40,161 +34,109 @@ impl AudioRingBuffer {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(BufferInner {
-                samples: VecDeque::with_capacity(MAX_BUFFER_SAMPLES + FRAME_SAMPLES_48K),
+                samples: VecDeque::new(),
                 armed_until: None,
             }),
             recording: AtomicBool::new(false),
         }
     }
 
-    fn is_burst_mode_locked(&self, inner: &mut BufferInner) -> bool {
-        if self.recording.load(Ordering::Acquire) {
-            return true;
-        }
-        if let Some(deadline) = inner.armed_until {
-            if Instant::now() < deadline {
-                return true;
+    fn lock(&self) -> MutexGuard<'_, BufferInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_burst_mode_locked(&self, inner: &BufferInner) -> bool {
+        self.recording.load(Ordering::Acquire)
+            || inner.armed_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Starts keeping audio because the phone asked for a recording, which
+    /// takes a moment to begin.
+    pub fn arm(&self) {
+        self.lock().armed_until = Some(Instant::now() + ARM_TTL);
+    }
+
+    /// The phone's dictation is over. If its recording still hasn't begun,
+    /// waits a little longer for it.
+    pub fn arm_briefly(&self) {
+        let mut inner = self.lock();
+        let limit = Instant::now() + ARM_TTL_AFTER_STOP;
+        inner.armed_until = inner.armed_until.map(|t| t.min(limit));
+    }
+
+    /// Begins or ends a recording. It begins with whatever arrived while
+    /// armed, and never with leftovers from an earlier one.
+    pub fn set_recording(&self, active: bool) {
+        let mut inner = self.lock();
+        if active {
+            if !self.is_burst_mode_locked(&inner) {
+                inner.samples.clear();
             }
             inner.armed_until = None;
+        } else {
+            // Stays armed if the phone has already asked for the next one.
+            inner.samples.clear();
         }
-        false
-    }
-
-    /// Pre-arms burst-safe buffering immediately when a remote start trigger
-    /// arrives on TCP, protecting audio bursts that land in the few
-    /// milliseconds before `RemoteMicRecorder::start()` completes.
-    pub fn arm_recording_burst(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.armed_until = Some(Instant::now() + PRE_RECORDING_ARM_TTL);
-    }
-
-    /// Transitions between active recording (12 s burst-safe cap) and idle
-    /// standby (80 ms low-latency drift cap).
-    pub fn set_recording(&self, active: bool) {
         self.recording.store(active, Ordering::Release);
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.armed_until = None;
-        if !active && inner.samples.len() > MAX_BUFFER_SAMPLES {
-            let excess = inner.samples.len().saturating_sub(TARGET_BUFFER_SAMPLES);
-            inner.samples.drain(..excess);
-        }
     }
 
-    /// Returns `true` when either actively recording or burst-armed for an
-    /// imminent recording start.
+    /// Returns `true` when either recording or armed for an imminent start.
     pub fn is_burst_mode(&self) -> bool {
-        if self.recording.load(Ordering::Acquire) {
-            return true;
-        }
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.is_burst_mode_locked(&mut inner)
+        self.is_burst_mode_locked(&self.lock())
     }
 
     /// Appends signed 16-bit little-endian PCM bytes (`i16le`) converted to
     /// normalized `f32` samples in `[-1.0, 1.0)`.
     pub fn push_pcm_i16le(&self, bytes: &[u8]) {
-        if bytes.len() < 2 {
+        let mut inner = self.lock();
+        if !self.is_burst_mode_locked(&inner) {
             return;
         }
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         for chunk in bytes.chunks_exact(2) {
             let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
             inner.samples.push_back(f32::from(sample) / 32768.0);
         }
-
-        if self.is_burst_mode_locked(&mut inner) {
-            if inner.samples.len() > RECORDING_MAX_BUFFER_SAMPLES {
-                let excess = inner
-                    .samples
-                    .len()
-                    .saturating_sub(RECORDING_MAX_BUFFER_SAMPLES);
-                inner.samples.drain(..excess);
-            }
-        } else if inner.samples.len() > MAX_BUFFER_SAMPLES {
-            let excess = inner.samples.len().saturating_sub(TARGET_BUFFER_SAMPLES);
-            inner.samples.drain(..excess);
-        }
+        let excess = inner.samples.len().saturating_sub(MAX_BUFFER_SAMPLES);
+        inner.samples.drain(..excess);
     }
 
     /// Pops one 20 ms (`960`-sample) 48 kHz frame into `out` if available.
     /// Returns `false` without mutating `out` when fewer than `960` samples are
     /// currently buffered.
     pub fn try_pop_frame(&self, out: &mut [f32; FRAME_SAMPLES_48K]) -> bool {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
+        let mut inner = self.lock();
         if inner.samples.len() < FRAME_SAMPLES_48K {
             return false;
         }
-
         for slot in out.iter_mut() {
             *slot = inner.samples.pop_front().unwrap_or(0.0);
         }
         true
     }
 
-    /// Pops one 20 ms (`960`-sample) 48 kHz frame into `out`, or fills `out`
-    /// with digital silence (`0.0`) when fewer than `960` samples are queued.
-    #[cfg(test)]
-    pub fn pop_frame_or_silence(&self, out: &mut [f32; FRAME_SAMPLES_48K]) {
-        if !self.try_pop_frame(out) {
-            out.fill(0.0);
-        }
-    }
-
     /// Drains every remaining sample currently buffered (used when stopping a
-    /// recording so the tail arriving right before `trigger_stop` is never lost).
+    /// recording so the tail arriving right before the stop is never lost).
     pub fn drain_remaining_samples(&self) -> Vec<f32> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.samples.drain(..).collect()
+        self.lock().samples.drain(..).collect()
     }
 
-    /// Clears queued audio only when idle (not recording or burst-armed) so
-    /// already-received speech before a mid-take socket drop is preserved.
+    /// Clears queued audio unless recording or armed, so already-received
+    /// speech before a mid-take socket drop is preserved.
     pub fn clear_if_idle(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !self.is_burst_mode_locked(&mut inner) {
+        let mut inner = self.lock();
+        if !self.is_burst_mode_locked(&inner) {
             inner.samples.clear();
         }
     }
 
     /// Clears all queued audio unconditionally (for example on explicit mute).
     pub fn clear(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.samples.clear();
+        self.lock().samples.clear();
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .samples
-            .len()
+        self.lock().samples.len()
     }
 }
 
@@ -208,9 +150,14 @@ impl Default for AudioRingBuffer {
 mod tests {
     use super::*;
 
+    fn pcm(samples: usize) -> Vec<u8> {
+        vec![1u8; samples * 2]
+    }
+
     #[test]
     fn converts_i16le_to_f32_and_pops_frame() {
         let buf = AudioRingBuffer::new();
+        buf.set_recording(true);
         let mut bytes = Vec::with_capacity(FRAME_SAMPLES_48K * 2);
         for i in 0..FRAME_SAMPLES_48K {
             let sample: i16 = if i % 2 == 0 { 16384 } else { -16384 };
@@ -219,22 +166,28 @@ mod tests {
         buf.push_pcm_i16le(&bytes);
 
         let mut out = [0.0f32; FRAME_SAMPLES_48K];
-        buf.pop_frame_or_silence(&mut out);
+        assert!(buf.try_pop_frame(&mut out));
         assert!((out[0] - 0.5).abs() < 1e-6);
         assert!((out[1] + 0.5).abs() < 1e-6);
-
-        // Next pop with empty buffer yields silence.
-        buf.pop_frame_or_silence(&mut out);
-        assert!(out.iter().all(|&s| s == 0.0));
+        assert!(!buf.try_pop_frame(&mut out));
     }
 
     #[test]
-    fn idle_clock_drift_guard_trims_to_target_depth() {
+    fn audio_outside_a_dictation_is_discarded() {
         let buf = AudioRingBuffer::new();
-        // Push 100 ms (4800 samples) while idle -> exceeds 80 ms ceiling (3840).
-        let bytes = vec![0u8; 4800 * 2];
-        buf.push_pcm_i16le(&bytes);
-        assert_eq!(buf.len(), TARGET_BUFFER_SAMPLES);
+        buf.push_pcm_i16le(&pcm(4800));
+        assert_eq!(buf.len(), 0);
+
+        buf.set_recording(true);
+        buf.push_pcm_i16le(&pcm(4800));
+        assert_eq!(buf.len(), 4800);
+
+        // The tail of this take must not turn up in the next one.
+        buf.set_recording(false);
+        buf.push_pcm_i16le(&pcm(4800));
+        assert_eq!(buf.len(), 0);
+        buf.set_recording(true);
+        assert_eq!(buf.len(), 0);
     }
 
     #[test]
@@ -257,37 +210,51 @@ mod tests {
         assert!(buf.try_pop_frame(&mut frame));
         assert!((frame[0] - 0.0).abs() < 1e-6);
         assert!((frame[1] - (10.0 / 32768.0)).abs() < 1e-6);
-
-        // Stopping trims excess back down to idle target depth.
-        buf.set_recording(false);
-        assert_eq!(buf.len(), TARGET_BUFFER_SAMPLES);
     }
 
     #[test]
-    fn arm_recording_burst_and_clear_if_idle_protect_spooled_audio() {
+    fn keeps_at_most_the_last_12_seconds() {
         let buf = AudioRingBuffer::new();
-        buf.arm_recording_burst();
+        buf.set_recording(true);
+        buf.push_pcm_i16le(&pcm(MAX_BUFFER_SAMPLES + 10));
+        assert_eq!(buf.len(), MAX_BUFFER_SAMPLES);
+    }
+
+    #[test]
+    fn audio_arriving_before_the_recording_begins_is_kept() {
+        let buf = AudioRingBuffer::new();
+        buf.arm();
         assert!(buf.is_burst_mode());
 
-        // 1.5 seconds arriving right after trigger_start before recorder.start().
-        let bytes = vec![0u8; (SAMPLE_RATE_48K + SAMPLE_RATE_48K / 2) * 2];
-        buf.push_pcm_i16le(&bytes);
-        assert_eq!(buf.len(), SAMPLE_RATE_48K + SAMPLE_RATE_48K / 2);
-
-        // Mid-take disconnect must not erase already-buffered speech.
+        // 1.5 seconds arriving right after trigger_start, before the recording.
+        let early = SAMPLE_RATE_48K + SAMPLE_RATE_48K / 2;
+        buf.push_pcm_i16le(&pcm(early));
+        // Neither a short dictation nor a dropped connection may erase it.
+        buf.arm_briefly();
         buf.clear_if_idle();
-        assert_eq!(buf.len(), SAMPLE_RATE_48K + SAMPLE_RATE_48K / 2);
-
-        // Drain all remaining samples on stop.
-        let drained = buf.drain_remaining_samples();
-        assert_eq!(drained.len(), SAMPLE_RATE_48K + SAMPLE_RATE_48K / 2);
+        buf.set_recording(true);
+        assert_eq!(buf.drain_remaining_samples().len(), early);
         assert_eq!(buf.len(), 0);
+    }
 
-        // Back to idle -> clear_if_idle clears cleanly.
+    #[test]
+    fn the_next_dictation_can_be_asked_for_before_this_one_ends() {
+        let buf = AudioRingBuffer::new();
+        buf.set_recording(true);
+        buf.arm();
         buf.set_recording(false);
-        buf.push_pcm_i16le(&vec![0u8; FRAME_SAMPLES_48K * 2]);
-        assert_eq!(buf.len(), FRAME_SAMPLES_48K);
-        buf.clear_if_idle();
+        buf.push_pcm_i16le(&pcm(960));
+        buf.set_recording(true);
+        assert_eq!(buf.len(), 960);
+    }
+
+    #[test]
+    fn leftovers_of_a_recording_that_never_began_are_dropped() {
+        let buf = AudioRingBuffer::new();
+        buf.arm();
+        buf.push_pcm_i16le(&pcm(960));
+        buf.lock().armed_until = Some(Instant::now());
+        buf.set_recording(true);
         assert_eq!(buf.len(), 0);
     }
 }
