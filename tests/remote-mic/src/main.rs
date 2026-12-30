@@ -125,6 +125,7 @@ fn main() {
             json!({
                 "status": hub.status(),
                 "triggers": *host.triggers.lock().unwrap(),
+                "muted": hub.is_muted(),
             })
         );
     }
