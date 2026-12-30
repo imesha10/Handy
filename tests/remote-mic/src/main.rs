@@ -26,7 +26,10 @@ struct TestHost {
 
 impl Host for TestHost {
     fn trigger(&self, trigger: Trigger) {
-        self.triggers.lock().unwrap().push(format!("{trigger:?}"));
+        // Locked until it's done, so that a test that sees the trigger also
+        // finds what it did.
+        let mut triggers = self.triggers.lock().unwrap();
+        triggers.push(format!("{trigger:?}"));
         let Some(hub) = HUB.get() else { return };
         match trigger {
             Trigger::Start => start(hub, Instant::now()),
@@ -55,12 +58,12 @@ fn finish(hub: &RemoteMicHub) {
         return;
     }
     let samples = hub.audio_buffer.drain_remaining_samples();
-    hub.recording_stopped();
     *RECORDED.lock().unwrap() = samples
         .iter()
         .step_by(FRAME_SAMPLES)
         .map(|s| (s * 32768.0) as i64)
         .collect();
+    hub.recording_stopped();
 }
 
 fn main() {
