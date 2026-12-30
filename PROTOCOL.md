@@ -204,13 +204,13 @@ code              = 288833
 ### Started on the phone
 
 - The phone sends `trigger_start`, the last 200 ms it remembers, then live audio, and finally `trigger_stop`. It does not wait for `dictation_start`.
-- After `trigger_stop` the phone keeps sending audio until the matching `dictation_stop`, for at most 2 s, because Handy can be set to record a little longer than the user asked.
 - The PC still sends `dictation_start`. The phone uses its `id` to recognise a later `dictation_stop`, which ends the take on the phone too, for example when the user cancels it on the PC.
 
 ### Rules
 
 - `id` increases with every dictation. A `dictation_stop` with any other `id` than the one the phone is sending for MUST be ignored; it belongs to an earlier dictation.
 - The phone MUST NOT send the same audio twice, even when two dictations follow each other closely.
+- After `trigger_stop` or `dictation_finish` the phone keeps sending audio until the matching `dictation_stop`, for at most 2 s, because Handy can be set to record a little longer than the user asked.
 - While muted, the phone sends no audio, whatever the PC asks for.
 - **Reconnecting:** the phone keeps up to 12 s of unsent dictation audio during an outage. For a dictation started on the PC, it sends that audio only if `HELLO_ACK` reports the same `dictation.id`, and discards it otherwise. For one started on the phone, it sends `trigger_start` first. If the user already ended it and `trigger_stop` had been sent, but `HELLO_ACK` still reports it, the phone sends `dictation_finish` instead.
 
