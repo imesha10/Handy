@@ -13,6 +13,14 @@
     "handyTitle": "Update Handy",
     "handy": "A phone tried to connect, but its Phone Mic app needs a newer version of Handy. Update Handy on this PC."
   },
+  "pairRequest": {
+    "title": "A Phone Wants to Pair",
+    "detail": "{{phone}} is asking to pair with this PC. If that's your phone, click Pair a phone."
+  },
+  "unreachable": {
+    "title": "Your Phone Can't Hear This PC",
+    "detail": "A phone is looking for this PC, but Handy's answers don't reach it. Turn the phone's Wi-Fi off and on again, or plug the phone in over USB."
+  },
   "dialog": {
     "title": "Pair a Phone",
     "waiting": "On your phone, open Phone Mic for Handy and tap Pair with Handy.",

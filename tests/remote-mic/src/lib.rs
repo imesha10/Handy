@@ -9,6 +9,8 @@ mod connection_tests;
 pub mod discovery;
 #[path = "../../../src-tauri/src/remote_mic/hub.rs"]
 pub mod hub;
+#[path = "../../../src-tauri/src/remote_mic/nearby.rs"]
+pub mod nearby;
 #[path = "../../../src-tauri/src/remote_mic/pairing.rs"]
 pub mod pairing;
 #[path = "../../../src-tauri/src/remote_mic/protocol.rs"]

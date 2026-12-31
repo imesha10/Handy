@@ -14,6 +14,7 @@ mod connection_tests;
 pub mod discovery;
 pub mod host;
 pub mod hub;
+pub mod nearby;
 pub mod pairing;
 pub mod protocol;
 pub mod secure;
@@ -139,7 +140,7 @@ pub fn init(app_handle: tauri::AppHandle) {
     });
 
     if initialized_here {
-        discovery::spawn(&hub.config);
+        discovery::spawn(Arc::clone(hub));
         server::spawn(Arc::clone(hub));
         adb::spawn(Arc::clone(hub), app_handle);
         info!(

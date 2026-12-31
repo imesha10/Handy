@@ -53,6 +53,8 @@ Discovery is **not** encrypted or authenticated. It only suggests an address to 
 
 - `magic` keeps its version 1 value so that old and new apps can still find each other and say which one needs updating. An offer without `version` comes from version 1.
 - A phone MUST keep trying further offers when the first one turns out not to be its paired PC, so another device on the network cannot block the connection by answering first.
+- A phone MUST also keep trying the address where it last reached a PC, even while nobody answers. Networks can lose broadcasts and the answers to them, and a PC that has lost track of the phone's hardware address learns it again from being contacted directly.
+- A phone opens a TCP connection as soon as it has an offer. One that is still searching 6 s later without having connected doesn't hear the answers, and then Handy tells the user. The phone does the same on its side when nothing has answered for about 10 s.
 
 ---
 
@@ -142,7 +144,7 @@ The PC answers with `HELLO_ACK`:
 | `error`              | Meaning                                                                                                                                                                                |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `not_paired`         | This PC is not paired with this phone. The phone forgets the pairing and asks the user to pair again. It can trust this answer, because the PC's certificate has already been checked. |
-| `not_pairing`        | `mode` was `"pair"`, but the user hasn't clicked **Pair a phone** (or another phone got there first). Retry.                                                                           |
+| `not_pairing`        | `mode` was `"pair"`, but the user hasn't clicked **Pair a phone** (or another phone got there first). Retry. Both apps tell the user that the click is missing.                            |
 | `unsupported_format` | Audio parameters not supported.                                                                                                                                                        |
 | `invalid_hello`      | Malformed `HELLO`.                                                                                                                                                                     |
 

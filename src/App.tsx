@@ -28,6 +28,7 @@ import {
 import { DebugSettings, ModelsSettings } from "./components/settings";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FileDropOverlay } from "./components/FileDropOverlay";
+import { PhonePairingDialog } from "./components/PhonePairingDialog";
 import { Sidebar, SidebarSection, SECTIONS_CONFIG } from "./components/Sidebar";
 import { WhatsNewGate } from "./components/whats-new";
 import { useSettings } from "./hooks/useSettings";
@@ -359,6 +360,7 @@ function App() {
   return (
     <>
       {content}
+      <PhonePairingDialog />
       <NoticePanel />
     </>
   );

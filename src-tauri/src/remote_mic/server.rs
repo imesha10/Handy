@@ -59,9 +59,12 @@ pub fn serve(hub: &Arc<RemoteMicHub>, listener: &TcpListener) {
                 let spawned = thread::Builder::new()
                     .name("remote-mic-client".to_string())
                     .spawn(move || {
-                        let peer = stream
-                            .peer_addr()
-                            .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
+                        let address = stream.peer_addr();
+                        if let Ok(address) = &address {
+                            hub.phone_reached(address.ip());
+                        }
+                        let peer =
+                            address.map_or_else(|_| "unknown".to_string(), |a| a.to_string());
                         if let Err(e) = handle_client(&hub, stream, &peer) {
                             debug!("remote_mic: connection from {peer} ended: {e}");
                         }
@@ -275,7 +278,7 @@ fn pair(
     channel: &Arc<SecureChannel>,
     reader: &mut SecureReader,
 ) -> io::Result<()> {
-    let Some(attempt) = hub.claim_pairing() else {
+    let Some(attempt) = hub.claim_pairing(&device_name) else {
         return refuse(channel, ERROR_NOT_PAIRING);
     };
 

@@ -3,6 +3,7 @@
 //! run the real thing; [`Host`] is the way out to the rest of Handy.
 
 use super::audio_buffer::AudioRingBuffer;
+use super::nearby::Nearby;
 use super::protocol::{
     pc_hostname, ControlPayload, DictationInfo, HelloAckPayload, PairMessage, DEFAULT_TCP_PORT,
     DEFAULT_UDP_PORT, ERROR_NOT_PAIRED, FRAME_CONTROL, FRAME_HELLO_ACK, FRAME_PAIR, FRAME_PING,
@@ -15,6 +16,7 @@ use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::io;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -123,6 +125,10 @@ pub struct PhoneMicStatus {
     pub phone_name: Option<String>,
     pub connected_via: Option<Transport>,
     pub outdated_app: Option<OutdatedApp>,
+    /// A phone that wants to pair and waits for a click on **Pair a phone**.
+    pub pair_request: Option<String>,
+    /// A phone is looking for this PC, but Handy's answers don't reach it.
+    pub phone_unreachable: bool,
     pub pairing: PairingStatus,
 }
 
@@ -237,6 +243,7 @@ struct State {
     pairing_attempt: u64,
     pairing_deadline: Instant,
     outdated_app: Option<OutdatedApp>,
+    nearby: Nearby,
 }
 
 impl State {
@@ -249,6 +256,18 @@ impl State {
 
     fn partner(&self) -> Option<&Partner> {
         self.store.as_ref().and_then(|(store, _)| store.partner())
+    }
+
+    /// `None` while the paired phone is connected: then it's someone else's.
+    fn pair_request(&self) -> Option<&str> {
+        match self.session {
+            Some(_) => None,
+            None => self.nearby.pair_request(),
+        }
+    }
+
+    fn phone_unreachable(&self) -> bool {
+        self.session.is_none() && self.nearby.has_unreachable()
     }
 
     /// Ends the phone's connection, if there is one.
@@ -326,6 +345,7 @@ impl RemoteMicHub {
                 pairing_attempt: 0,
                 pairing_deadline: Instant::now(),
                 outdated_app: None,
+                nearby: Nearby::default(),
             }),
         });
         if let Err(e) = hub.tls_config() {
@@ -365,6 +385,8 @@ impl RemoteMicHub {
                 .or_else(|| state.partner().map(|p| p.name.clone())),
             connected_via: state.session.as_ref().map(|s| s.transport),
             outdated_app: state.outdated_app,
+            pair_request: state.pair_request().map(str::to_string),
+            phone_unreachable: state.phone_unreachable(),
             pairing: match &state.pairing {
                 Pairing::Idle => PairingStatus::Idle,
                 Pairing::Waiting | Pairing::Exchanging => PairingStatus::Waiting,
@@ -395,6 +417,42 @@ impl RemoteMicHub {
             Trigger::Toggle | Trigger::Finish => {}
         }
         self.host.trigger(trigger);
+    }
+
+    // --- Phones that don't get any further --------------------------------
+
+    /// Changes what is known about them, and reports it if the user should see
+    /// something else now.
+    fn update_nearby<T>(&self, update: impl FnOnce(&mut Nearby) -> T) -> T {
+        let shown = |state: &State| {
+            let name = state.pair_request().map(str::to_string);
+            (name, state.phone_unreachable())
+        };
+        let (result, changed) = {
+            let mut state = self.lock();
+            let before = shown(&state);
+            let result = update(&mut state.nearby);
+            (result, shown(&state) != before)
+        };
+        if changed {
+            self.notify();
+        }
+        result
+    }
+
+    /// A phone asked where this PC is. Returns whether it has just become clear
+    /// that it doesn't hear the answers.
+    pub fn phone_searched(&self, from: IpAddr, at: Instant) -> bool {
+        self.update_nearby(|nearby| nearby.searched(from, at))
+    }
+
+    /// A phone got through to this PC, whatever comes of it.
+    pub fn phone_reached(&self, from: IpAddr) {
+        self.update_nearby(|nearby| nearby.connected(from));
+    }
+
+    pub fn forget_silent_phones(&self, now: Instant) {
+        self.update_nearby(|nearby| nearby.expire(now));
     }
 
     // --- Connection -------------------------------------------------------
@@ -581,6 +639,7 @@ impl RemoteMicHub {
             let mut state = self.lock();
             self.tls_config_locked(&mut state)?;
             state.end_pairing(Pairing::Waiting);
+            state.nearby.forget_pair_request();
             state.pairing_attempt += 1;
             state.pairing_deadline = Instant::now() + window;
             state.pairing_attempt
@@ -598,6 +657,7 @@ impl RemoteMicHub {
             self.cancel_pairing();
             return Err(e);
         }
+        info!("remote_mic: waiting for a phone to pair");
         self.notify();
         Ok(())
     }
@@ -618,14 +678,26 @@ impl RemoteMicHub {
         }
     }
 
-    /// Reserves the open pairing window for one phone.
-    pub fn claim_pairing(&self) -> Option<u64> {
-        let mut state = self.lock();
-        if !matches!(state.pairing, Pairing::Waiting) {
-            return None;
+    /// Reserves the open pairing window for one phone. Without one, the user
+    /// gets to know that a phone is asking.
+    pub fn claim_pairing(&self, phone_name: &str) -> Option<u64> {
+        {
+            let mut state = self.lock();
+            if matches!(state.pairing, Pairing::Waiting) {
+                state.pairing = Pairing::Exchanging;
+                return Some(state.pairing_attempt);
+            }
+            if state.pairing.is_running() {
+                return None;
+            }
+            if state.nearby.pair_request() != Some(phone_name) {
+                info!(
+                    "remote_mic: '{phone_name}' asks to pair; waiting for a click on Pair a phone"
+                );
+            }
         }
-        state.pairing = Pairing::Exchanging;
-        Some(state.pairing_attempt)
+        self.update_nearby(|nearby| nearby.asked_to_pair(phone_name, Instant::now()));
+        None
     }
 
     /// The phone went away before this PC revealed its number, so nothing was
@@ -650,6 +722,7 @@ impl RemoteMicHub {
             if state.pairing_attempt != attempt || !matches!(state.pairing, Pairing::Exchanging) {
                 return false;
             }
+            info!("remote_mic: comparing codes with '{}'", phone.name);
             state.pairing_deadline = Instant::now() + PAIRING_WINDOW;
             state.pairing = Pairing::Comparing {
                 channel: Arc::clone(channel),
@@ -737,6 +810,7 @@ impl RemoteMicHub {
             }
             state.pairing = Pairing::Idle;
         }
+        info!("remote_mic: stopped pairing");
         self.notify();
     }
 

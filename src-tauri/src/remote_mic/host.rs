@@ -106,6 +106,8 @@ pub fn get_phone_mic_status() -> PhoneMicStatus {
             phone_name: None,
             connected_via: None,
             outdated_app: None,
+            pair_request: None,
+            phone_unreachable: false,
             pairing: PairingStatus::Idle,
         },
     }

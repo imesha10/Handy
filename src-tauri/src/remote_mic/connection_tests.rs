@@ -1,6 +1,7 @@
 //! Runs the real server against a phone made of a plain TLS client.
 
 use super::audio_buffer::SAMPLE_RATE_48K;
+use super::discovery;
 use super::hub::{
     Host, OutdatedApp, PairingFailure, PairingStatus, RemoteMicConfig, RemoteMicHub, Transport,
     Trigger, PAIRING_WINDOW,
@@ -14,7 +15,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -393,6 +394,71 @@ fn pairing_only_works_after_clicking_pair() {
     });
     let (_, ack) = Connection::hello(&pc, &phone, "pair");
     assert_eq!(ack["error"], "not_pairing");
+}
+
+#[test]
+fn says_when_a_phone_waits_for_a_click_on_pair() {
+    let pc = Pc::new();
+    let phone = phone();
+    assert_eq!(pc.hub.status().pair_request, None);
+    let (_, ack) = Connection::hello(&pc, &phone, "pair");
+    assert_eq!(ack["error"], "not_pairing");
+    assert_eq!(pc.hub.status().pair_request.as_deref(), Some("Galaxy S23"));
+
+    // The click that was missing. The phone comes back by itself.
+    pc.pair(&phone);
+    assert_eq!(pc.hub.status().pair_request, None);
+
+    // While the paired phone is connected, it's someone else who asks.
+    let connection = Connection::connect(&pc, &phone);
+    Connection::hello(&pc, &self::phone(), "pair");
+    assert_eq!(pc.hub.status().pair_request, None);
+    drop(connection);
+    wait_for("the disconnect", || pc.hub.status().connected_via.is_none());
+    assert!(pc.hub.status().pair_request.is_some());
+    pc.hub
+        .forget_silent_phones(Instant::now() + Duration::from_secs(60));
+    assert_eq!(pc.hub.status().pair_request, None);
+}
+
+#[test]
+fn says_when_a_phone_does_not_hear_the_answers() {
+    let pc = Pc::new();
+    let phone = phone();
+    let start = Instant::now();
+    let address = pc.address.ip();
+    assert!(!pc.hub.phone_searched(address, start));
+    assert!(!pc.hub.status().phone_unreachable);
+    assert!(pc
+        .hub
+        .phone_searched(address, start + Duration::from_secs(8)));
+    assert!(pc.hub.status().phone_unreachable);
+
+    // Any connection shows that it hears them after all.
+    let (_, ack) = Connection::hello(&pc, &phone, "connect");
+    assert_eq!(ack["error"], "not_paired");
+    assert!(!pc.hub.status().phone_unreachable);
+}
+
+#[test]
+fn answers_a_phone_that_searches_for_the_pc() {
+    let pc = Pc::new();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let hub = Arc::clone(&pc.hub);
+    thread::spawn(move || discovery::serve(&hub, &socket));
+
+    let phone = UdpSocket::bind("127.0.0.1:0").unwrap();
+    phone.set_read_timeout(Some(PATIENCE)).unwrap();
+    phone.send_to(b"something else", address).unwrap();
+    let question = json!({"magic": DISCOVERY_MAGIC, "type": "discover"}).to_string();
+    phone.send_to(question.as_bytes(), address).unwrap();
+    let mut answer = [0; 2048];
+    let len = phone.recv(&mut answer).unwrap();
+    let offer: Value = serde_json::from_slice(&answer[..len]).unwrap();
+    assert_eq!(offer["type"], "offer");
+    assert_eq!(offer["version"], 2);
+    assert_eq!(offer["tcp_port"], DEFAULT_TCP_PORT);
 }
 
 #[test]

@@ -1446,7 +1446,15 @@ export type PhoneMicStatus = {
 /**
  * The paired phone, connected or not.
  */
-phone_name: string | null; connected_via: Transport | null; outdated_app: OutdatedApp | null; pairing: PairingStatus }
+phone_name: string | null; connected_via: Transport | null; outdated_app: OutdatedApp | null; 
+/**
+ * A phone that wants to pair and waits for a click on **Pair a phone**.
+ */
+pair_request: string | null; 
+/**
+ * A phone is looking for this PC, but Handy's answers don't reach it.
+ */
+phone_unreachable: boolean; pairing: PairingStatus }
 /**
  * Sent whenever something the phone row shows has changed.
  */
