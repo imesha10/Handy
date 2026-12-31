@@ -13,7 +13,7 @@ This fork of [`cjpais/Handy`](https://github.com/cjpais/Handy) integrates a zero
 - **Paired and encrypted:** Pair your phone with Handy once. After that, all traffic is encrypted (TLS 1.3), over Wi-Fi and USB alike, and each side refuses any device it isn't paired with.
 - **Only listens while you dictate:** Handy tells the phone when a dictation starts and stops, and the phone sends audio only in between. It keeps the last 1.5 seconds in its own memory, so your first words aren't cut off.
 - **Remote Dictation Trigger:** Trigger Handy dictation directly from the Android app (Tap-to-Toggle or Hold-to-Talk).
-- **Native Tauri Auto-Updates & Daily Upstream Sync:** Checks this fork's GitHub Releases (`latest.json`) for 1-click updates and automatically rebases onto new `cjpais/Handy` releases daily.
+- **Native Tauri Auto-Updates & Daily Upstream Sync:** Checks this fork's GitHub Releases (`latest.json`) for 1-click updates. Once a day, the fork looks for a new `cjpais/Handy` release, merges it and publishes it with the phone mic.
 
 ## Quick Setup
 

@@ -1,14 +1,9 @@
 name: "Remote Mic Tests"
 
-# Tests the phone connection on its own, without building all of Handy.
+# Tests the phone connection on its own, without building all of Handy. Start it
+# on a branch before merging that into remote-mic; pushes don't start it.
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "src-tauri/src/remote_mic/**"
-      - "tests/remote-mic/**"
-      - "src/**"
-      - ".github/workflows/remote-mic-tests.yml"
 
 permissions:
   contents: read

@@ -144,7 +144,7 @@ The PC answers with `HELLO_ACK`:
 | `error`              | Meaning                                                                                                                                                                                |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `not_paired`         | This PC is not paired with this phone. The phone forgets the pairing and asks the user to pair again. It can trust this answer, because the PC's certificate has already been checked. |
-| `not_pairing`        | `mode` was `"pair"`, but the user hasn't clicked **Pair a phone** (or another phone got there first). Retry. Both apps tell the user that the click is missing.                            |
+| `not_pairing`        | `mode` was `"pair"`, but the user hasn't clicked **Pair a phone** (or another phone got there first). Retry. Both apps tell the user that the click is missing.                        |
 | `unsupported_format` | Audio parameters not supported.                                                                                                                                                        |
 | `invalid_hello`      | Malformed `HELLO`.                                                                                                                                                                     |
 
