@@ -72,6 +72,10 @@ For detailed build instructions including platform-specific requirements, see [B
   <a href="https://cantydigital.com.au/">
     <img src="sponsor-images/cantydigital.png" alt="Canty Digital" width="120" height="120">
   </a>
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://com2.com.au/">
+    <img src="sponsor-images/com2-communications.png" alt="Com2 Communications" width="120" height="120">
+  </a>
 </div>
 
 ## Integrations
@@ -164,6 +168,15 @@ If you switch between a MacBook keyboard and an external one, pick a shortcut bu
 Windows doesn't let Handy paste into apps that are running as administrator, so Handy shows an error and the transcript is saved in History. With the Handy Keys keyboard implementation, the shortcut also won't work while an administrator app is focused. This is expected. To use Handy with these apps, run Handy as administrator too.
 
 ### Linux Notes
+
+**Installing the RPM (Fedora, openSUSE):**
+
+The `.rpm` is signed with Handy's release key (fingerprint `2B9F 17EB C8F4 4A76 EE2A 65D0 2398 061D ABE4 AC2D`). RPM 6, the default from Fedora 45, refuses packages whose signature it can't verify, so import the key once before installing:
+
+```bash
+sudo rpm --import https://raw.githubusercontent.com/cjpais/Handy/main/handy-rpm.asc
+sudo rpm -i Handy-*.rpm
+```
 
 **Paste Method:**
 
